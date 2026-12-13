@@ -168,7 +168,7 @@ target_link_libraries(champsim_core
     LibLZMA::LibLZMA
     BZip2::BZip2
     ZLIB::ZLIB
-    yaml-cpp
+    yaml-cpp::yaml-cpp
     spdlog::spdlog)
 
 # Building an executable
