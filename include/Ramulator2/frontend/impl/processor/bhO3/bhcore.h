@@ -1,144 +1,120 @@
-#ifndef     RAMULATOR_FRONTEND_PROCESSOR_BH_CORE_H
-#define     RAMULATOR_FRONTEND_PROCESSOR_BH_CORE_H
+#ifndef RAMULATOR_FRONTEND_PROCESSOR_BHO3_CORE_H
+#define RAMULATOR_FRONTEND_PROCESSOR_BHO3_CORE_H
 
-#include <vector>
-#include <string>
+#include <cstdint>
 #include <functional>
-#include <filesystem>
-#include <fstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
-#include "ProjectConfiguration.h" // User file
-
-#include "Ramulator2/base/type.h"
 #include "Ramulator2/base/request.h"
-#include "Ramulator2/translation/translation.h"
+#include "Ramulator2/base/type.h"
+#include "Ramulator2/translation/i_translation.h"
 
 namespace Ramulator {
 
 class BHO3LLC;
 
-class BHO3Core: public Clocked<BHO3Core> {
+// BHO3Core — same simplified out-of-order pipeline as SimpleO3Core, but
+// holds a pointer to BHO3LLC instead of SimpleO3LLC so the LLC's
+// blacklist API is callable. Pipeline behavior (trace replay, instruction
+// window, retire logic) is identical.
+class BHO3Core {
   friend class BHO3;
-  struct Inst {
-    int bubble_count = 0;
-    Addr_t load_addr = -1;
-    Addr_t store_addr = -1;
-  };
-  
   class Trace {
     friend class BHO3Core;
+    struct Inst {
+      int bubble_count = 0;
+      Addr_t load_addr = -1;
+      Addr_t store_addr = -1;
+    };
 
     std::vector<Inst> m_trace;
     size_t m_trace_length = 0;
     size_t m_curr_trace_idx = 0;
 
-    public:
-      Trace(std::string file_path_str);
-      const Inst& get_next_inst();
+   public:
+    Trace(std::string file_path_str);
+    const Inst& get_next_inst();
   };
 
-  /**
-   * @brief   Simplified ROB of an O3 processor.
-   * @details
-   * We model
-   */
   class InstWindow {
     friend class BHO3Core;
-    private:
-      int m_ipc = 4;          // How many instructions we can retire in a cycle
-      int m_depth = 128;      // How many inflight instructions we can keep track of
 
-      int m_load = 0;         // The current load
-      int m_head_idx = 0;     // Head index. New instructions are inserted at the head index.
-      int m_tail_idx = 0;     // Tail index. The instruction at the tail will be retired first.
+   private:
+    int m_ipc = 4;
+    int m_depth = 128;
 
-      std::vector<bool>   m_ready_list;   // Bitvector to mark whether each instruction is ready to be retired.
-      std::vector<Addr_t> m_addr_list;    // Which address is each LD/ST instruction targeting? TODO: Perf. optimization with unordered map?
-      std::vector<Clk_t>  m_depart_list;  // When did this request leave the core?  
+    int m_load = 0;
+    int m_head_idx = 0;
+    int m_tail_idx = 0;
 
-    public:
-      InstWindow(int ipc = 4, int depth = 128);      
+    std::vector<bool> m_ready_list;
+    std::vector<Addr_t> m_addr_list;
 
-      bool   is_full();
+   public:
+    InstWindow(int ipc = 4, int depth = 128);
 
-      /**
-       * @brief   Inserts an instruction to the window.
-       * 
-       * @param ready True if instruction is a non-memory instruction. False otherwise.
-       * @param addr  -1 if non-memory, the actual LD/ST address otherwise.
-       */
-      void   insert(bool ready, Addr_t addr, Clk_t clk);
-
-      /**
-       * @brief   Tries to retire instructions from the tail of the window
-       * 
-       * @return int The number of instructions retired.
-       */
-      int    retire();
-
-      /**
-       * @brief   Set a memory instruction to ready. Called by the callback when a request is served by the memory
-       * 
-       * @return Clk_t depart cycle of this address
-       */
-      Clk_t  set_ready(Addr_t addr);
+    bool is_full();
+    void insert(bool ready, Addr_t addr);
+    int retire();
+    void set_ready(Addr_t addr);
   };
 
-  private:
-    int m_id = -1;
+ private:
+  const Clk_t& m_clk;
+  int m_id = -1;
 
-    Trace m_trace;
-    InstWindow m_window;
-    ITranslation* m_translation;
-    BHO3LLC* m_llc;
+  Trace m_trace;
+  InstWindow m_window;
+  ITranslation* m_translation;
+  BHO3LLC* m_llc;
 
-    std::function<void(Request&)> m_callback;
+  std::function<void(Request&)> m_callback;
 
-    int    m_num_bubbles = 0;
-    Addr_t m_load_addr = -1;
-    Addr_t m_writeback_addr = -1;
+  int m_num_bubbles = 0;
+  Addr_t m_load_addr = -1;
+  Addr_t m_writeback_addr = -1;
 
-    size_t m_num_expected_insts = 0;  
-    uint64_t m_num_max_cycles = 0;
-    Clk_t m_last_mem_cycle = 0; // The last cycle that a memory request departs from mc
-    int m_lat_hist_sens = 0;
-    std::unordered_map<int, uint64_t> m_lat_histogram;
-    std::filesystem::path m_dump_path;
+  size_t m_num_expected_insts = 0;
+  uint64_t m_num_max_cycles = 0;       // hard cap on sim cycles for this core
+  Clk_t m_last_mem_cycle = 0;
 
-    bool m_is_attacker = false;
+  // Attacker-tracking metadata
+  bool m_is_attacker = false;          // true → core is the synthetic RH attacker
+  int m_lat_hist_sens = 0;             // cycles per histogram bucket (0 disables)
+  std::string m_dump_path;             // directory for end-of-sim histogram dump (unused for now)
+  std::unordered_map<int, uint64_t> m_lat_histogram;  // bucket → count
 
-    void dump_latency_histogram();
+ public:
+  bool reached_expected_num_insts = false;
+  bool reached_max_cycles = false;
+  size_t s_insts_retired = 0;
+  size_t s_insts_recorded = 0;         // instructions retired before reaching expected count
+  size_t s_mem_requests_issued = 0;    // memory requests successfully sent to LLC
+  size_t s_cycles_recorded = 0;
+  Clk_t s_mem_access_cycles = 0;
 
-  /************************************************
-   *              Core Statistics
-   ***********************************************/
-  public:
-    bool reached_expected_num_insts = false;
-    size_t s_insts_retired = 0; 
-    size_t s_cycles_recorded = 0; 
-    size_t s_insts_recorded = 0;
-    Clk_t  s_mem_access_cycles = 0; 
-    size_t s_mem_requests_issued = 0;
+ public:
+  BHO3Core(const Clk_t& clk, int id, int ipc, int depth, size_t num_expected_insts,
+           uint64_t num_max_cycles, std::string trace_path, ITranslation* translation,
+           BHO3LLC* llc, int lat_hist_sens, std::string dump_path, bool is_attacker);
 
-  public:
-    BHO3Core(int id, int ipc, int depth,
-      size_t num_expected_insts, uint64_t num_max_cycles, std::string trace_path,
-      ITranslation* translation, BHO3LLC* llc, int lat_hist_sens, std::string& dump_path, bool is_attacker);
+  void tick();
+  void receive(Request& req);
 
-    /**
-     * @brief   Ticks the core.
-     * 
-     */
-    void tick() override;
+  // True if the core has reached either its instruction count or its
+  // cycle cap (the frontend stops when all cores are finished).
+  bool is_finished() const {
+    return reached_expected_num_insts || reached_max_cycles;
+  }
 
-    /**
-     * @brief   Called when a request is served by the memory.
-     * 
-     */
-    void receive(Request& req);
+  // Write the per-core latency histogram to "{m_dump_path}/core_{id}_lat_hist.csv".
+  // No-op if m_dump_path is empty or m_lat_hist_sens is 0 (histogram disabled).
+  // Called by the frontend's finalize() at end of simulation.
+  void dump_histogram() const;
 };
 
-}        // namespace Ramulator
+}  // namespace Ramulator
 
-
-#endif   // RAMULATOR_FRONTEND_PROCESSOR_BH_CORE_H
+#endif  // RAMULATOR_FRONTEND_PROCESSOR_BHO3_CORE_H

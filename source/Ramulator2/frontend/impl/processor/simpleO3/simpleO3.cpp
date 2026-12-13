@@ -1,128 +1,140 @@
+#include <fmt/format.h>
 #include <functional>
+#include <memory>
 
+#include "Ramulator2/base/param.h"
 #include "Ramulator2/base/utils.h"
-#include "Ramulator2/frontend/frontend.h"
-#include "Ramulator2/translation/translation.h"
+#include "Ramulator2/frontend/i_frontend.h"
 #include "Ramulator2/frontend/impl/processor/simpleO3/core.h"
 #include "Ramulator2/frontend/impl/processor/simpleO3/llc.h"
+#include "Ramulator2/translation/i_translation.h"
 
+#include "ProjectConfiguration.h" // User file
 
 namespace Ramulator {
 
+// Trace format (one file per core, passed via "traces" param):
+// One instruction per line, space-separated.
+//   <bubble_count> <load_addr> [store_addr]
+//
+// - bubble_count: number of non-memory instructions before this memory access
+// - load_addr:    load address (decimal or 0x hex)
+// - store_addr:   optional store/writeback address (decimal or 0x hex)
+//
+// Example:
+//   3 20734016
+//   8 20841280 20841280
+//
+// The trace replays cyclically.
 class SimpleO3 final : public IFrontEnd, public Implementation {
-  RAMULATOR_REGISTER_IMPLEMENTATION(IFrontEnd, SimpleO3, "SimpleO3", "Simple timing model OoO processor frontend.")
+  RAMULATOR_REGISTER_IMPLEMENTATION(IFrontEnd, SimpleO3, "SimpleO3")
 
-  private:
-    ITranslation*  m_translation;
+ private:
+  ITranslation* m_translation;
 
-    int m_num_cores = -1;
-    std::vector<SimpleO3Core*> m_cores;
-    SimpleO3LLC* m_llc;
+  int m_num_cores = -1;
+  std::vector<std::unique_ptr<SimpleO3Core>> m_cores;
+  std::unique_ptr<SimpleO3LLC> m_llc;
 
-    size_t m_num_expected_insts = 0;
+  int m_num_expected_insts;
+  std::vector<std::string> m_traces;
+  int m_ipc;
+  int m_depth;
+  int m_llc_latency;
+  int m_llc_linesize_bytes;
+  int m_llc_associativity;
+  int m_llc_num_mshr_per_core;
+  std::string m_llc_capacity_str;
 
-    std::string serialization_filename;
+ public:
+  void init() override {
+    RAMULATOR_PARSE_PARAM(m_clock_ratio, unsigned int, "clock_ratio").required();
+    RAMULATOR_PARSE_PARAM(m_num_expected_insts, int, "num_expected_insts").required();
+    RAMULATOR_PARSE_PARAM(m_traces, std::vector<std::string>, "traces").required();
+    RAMULATOR_PARSE_PARAM(m_ipc, int, "ipc").default_val(4);
+    RAMULATOR_PARSE_PARAM(m_depth, int, "inst_window_depth").default_val(128);
+    RAMULATOR_PARSE_PARAM(m_llc_latency, int, "llc_latency").default_val(47);
+    RAMULATOR_PARSE_PARAM(m_llc_linesize_bytes, int, "llc_linesize").default_val(64);
+    RAMULATOR_PARSE_PARAM(m_llc_associativity, int, "llc_associativity").default_val(8);
+    RAMULATOR_PARSE_PARAM(m_llc_capacity_str, std::string, "llc_capacity_per_core").default_val("2MB");
+    RAMULATOR_PARSE_PARAM(m_llc_num_mshr_per_core, int, "llc_num_mshr_per_core").default_val(16);
 
+    m_num_cores = m_traces.size();
+    int llc_capacity_per_core = parse_capacity_str(m_llc_capacity_str);
 
-  public:
-    void init() override {
-      m_clock_ratio = param<uint>("clock_ratio").required();
-      
-      // Core params
-      std::vector<std::string> trace_list = param<std::vector<std::string>>("traces").desc("A list of traces.").required();
-      m_num_cores = trace_list.size();
+    RAMULATOR_CREATE_CHILD(m_translation, ITranslation);
 
-      int ipc   = param<int>("ipc").desc("IPC of the SimpleO3 core.").default_val(4);
-      int depth = param<int>("inst_window_depth").desc("Instruction window size of the SimpleO3 core.").default_val(128);
+    m_llc = std::make_unique<SimpleO3LLC>(m_clk, m_llc_latency, llc_capacity_per_core * m_num_cores,
+                                          m_llc_linesize_bytes, m_llc_associativity,
+                                          m_llc_num_mshr_per_core * m_num_cores);
 
-      // LLC params
-      int llc_latency           = param<int>("llc_latency").desc("Aggregated latency of the LLC.").default_val(47);
-      int llc_linesize_bytes    = param<int>("llc_linesize").desc("LLC cache line size in bytes.").default_val(64);
-      int llc_associativity     = param<int>("llc_associativity").desc("LLC set associativity.").default_val(8);
-      int llc_capacity_per_core = parse_capacity_str(param<std::string>("llc_capacity_per_core").desc("LLC capacity per core.").default_val("2MB"));
-      int llc_num_mshr_per_core = param<int>("llc_num_mshr_per_core").desc("Number of LLC MSHR entries per core.").default_val(16);
+    for (int id = 0; id < m_num_cores; id++) {
+      auto core = std::make_unique<SimpleO3Core>(m_clk, id, m_ipc, m_depth, m_num_expected_insts, m_traces[id],
+                                                 m_translation, m_llc.get());
+      core->m_callback = [this](Request& req) { return this->receive(req); };
+      m_cores.push_back(std::move(core));
+    }
 
-      // Simulation parameters
-      m_num_expected_insts = param<int>("num_expected_insts").desc("Number of instructions that the frontend should execute.").required();
+    m_stats.add("num_expected_insts", m_num_expected_insts);
+    m_stats.add("llc_eviction", m_llc->s_llc_eviction);
+    m_stats.add("llc_read_access", m_llc->s_llc_read_access);
+    m_stats.add("llc_write_access", m_llc->s_llc_write_access);
+    m_stats.add("llc_read_misses", m_llc->s_llc_read_misses);
+    m_stats.add("llc_write_misses", m_llc->s_llc_write_misses);
+    m_stats.add("llc_mshr_unavailable", m_llc->s_llc_mshr_unavailable);
 
-      // Create address translation module
-      m_translation = create_child_ifce<ITranslation>();
-
-      // Create the LLC
-      m_llc = new SimpleO3LLC(llc_latency, llc_capacity_per_core * m_num_cores, llc_linesize_bytes, llc_associativity, llc_num_mshr_per_core * m_num_cores);
-      // m_llc->deserialize(serialization_filename);
-      // m_llc->serialize(serialization_filename);
-
-      // Create the cores
-      for (int id = 0; id < m_num_cores; id++) {
-        SimpleO3Core* core = new SimpleO3Core(id, ipc, depth, m_num_expected_insts, trace_list[id], m_translation, m_llc);
-        core->m_callback = [this](Request& req){return this->receive(req);} ;
-        m_cores.push_back(core);
-      }
-
-      m_logger = Logging::create_logger("SimpleO3");
-
-      // Register the stats
-      register_stat(m_num_expected_insts).name("num_expected_insts");
-      register_stat(m_llc->s_llc_eviction).name("llc_eviction");
-      register_stat(m_llc->s_llc_read_access).name("llc_read_access");
-      register_stat(m_llc->s_llc_write_access).name("llc_write_access");
-      register_stat(m_llc->s_llc_read_misses).name("llc_read_misses");
-      register_stat(m_llc->s_llc_write_misses).name("llc_write_misses");
-      register_stat(m_llc->s_llc_mshr_unavailable).name("llc_mshr_unavailable");
-      
 #if (USER_CODES == ENABLE)
-      for (size_t core_id = 0; core_id < m_cores.size(); core_id++) {
+    for (size_t core_id = 0; core_id < m_cores.size(); core_id++) {
 #else
-      for (int core_id = 0; core_id < m_cores.size(); core_id++) {
-#endif
-        // register_stat(m_cores[core_id]->s_insts_retired).name("cycles_retired_core_{}", core_id);
-        register_stat(m_cores[core_id]->s_cycles_recorded).name("cycles_recorded_core_{}", core_id);
-        register_stat(m_cores[core_id]->s_mem_access_cycles).name("memory_access_cycles_recorded_core_{}", core_id);
-      }
+    for (int core_id = 0; core_id < m_cores.size(); core_id++) {
+#endif /* USER_CODES */
+      m_stats.add(fmt::format("cycles_recorded_core_{}", core_id), m_cores[core_id]->s_cycles_recorded);
+      m_stats.add(fmt::format("memory_access_cycles_recorded_core_{}", core_id), m_cores[core_id]->s_mem_access_cycles);
+    }
+  }
+
+  void tick() override {
+    m_clk++;
+
+    constexpr Clk_t kHeartbeatInterval = 10'000'000;
+    if (m_clk % kHeartbeatInterval == 0) {
+      m_logger.info(fmt::format("Processor Heartbeat {} cycles.", m_clk));
     }
 
-    void tick() override {
-      m_clk++;
+    m_llc->tick();
+    for (auto& core : m_cores) {
+      core->tick();
+    }
+  }
 
-      if(m_clk % 10000000 == 0) {
-        m_logger->info("Processor Heartbeat {} cycles.", m_clk);
-      }
+  void receive(Request& req) {
+    m_llc->receive(req);
 
-      m_llc->tick();
-      for (auto core : m_cores) {
-        core->tick();
+    // Completed LLC requests are returned to their source cores.
+    for (auto r : m_llc->m_receive_requests[req.addr]) {
+      r.arrive = req.arrive;
+      r.depart = req.depart;
+      m_cores[r.source_id]->receive(r);
+    }
+    m_llc->m_receive_requests[req.addr].clear();
+  };
+
+  bool is_finished() override {
+    for (auto& core : m_cores) {
+      if (!(core->reached_expected_num_insts)) {
+        return false;
       }
     }
+    return true;
+  }
 
-    void receive(Request& req) {
-      m_llc->receive(req);
+  void connect_memory_system(IMemorySystem* memory_system) override {
+    m_llc->connect_memory_system(memory_system);
+  };
 
-      // TODO: LLC latency for the core to receive the request?
-      for (auto r : m_llc->m_receive_requests[req.addr]) {
-        r.arrive = req.arrive;
-        r.depart = req.depart;
-        m_cores[r.source_id]->receive(r);
-      }
-      m_llc->m_receive_requests[req.addr].clear();
-    };
-
-    bool is_finished() override {
-      for (auto core : m_cores) {
-        if (!(core->reached_expected_num_insts)){
-          return false;
-        }
-      }
-      return true;
-    }
-
-    void connect_memory_system(IMemorySystem* memory_system) override {
-      m_llc->connect_memory_system(memory_system);
-    };
-
-    int get_num_cores() override {
-      return m_num_cores;
-    };
+  int get_num_cores() override {
+    return m_num_cores;
+  };
 };
 
-}        // namespace Ramulator
+}  // namespace Ramulator

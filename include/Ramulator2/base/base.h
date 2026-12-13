@@ -1,346 +1,379 @@
-#ifndef     RAMULATOR_BASE_BASE_H
-#define     RAMULATOR_BASE_BASE_H
+#ifndef RAMULATOR_BASE_BASE_H
+#define RAMULATOR_BASE_BASE_H
 
-#include <string>
-#include <vector>
-#include <queue>
-#include <unordered_map>
+#include <algorithm>
 #include <functional>
-#include <iostream>
+#include <iosfwd>
+#include <map>
+#include <memory>
+#include <queue>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
-#include <spdlog/spdlog.h>
-#include <yaml-cpp/yaml.h>
-
-#include "Ramulator2/base/type.h"
+#include "Ramulator2/base/config_node.h"
 #include "Ramulator2/base/factory.h"
-#include "Ramulator2/base/clocked.h"
+#include "Ramulator2/base/logger.h"
 #include "Ramulator2/base/param.h"
-#include "Ramulator2/base/exception.h"
-#include "Ramulator2/base/logging.h"
-#include "Ramulator2/base/debug.h"
 #include "Ramulator2/base/request.h"
-#include "Ramulator2/base/utils.h"
 #include "Ramulator2/base/stats.h"
-
-
-#ifndef uint
-#define uint unsigned int
-#endif
+#include "Ramulator2/base/type.h"
+#include "Ramulator2/base/utils.h"
 
 namespace Ramulator {
-
-DECLARE_DEBUG_FLAG(DINIT);
-ENABLE_DEBUG_FLAG(DINIT);
 
 class IFrontEnd;
 class IMemorySystem;
 
-/**
- * @brief     Base class for concrete implementation of an interface in Ramulator.
- * 
- * @details
- * A common base class for concrete implementations of interfaces in Ramulator.
- * An implementation of an interface should inherit from both its corresponding interface class and this class. 
- * 
- */
-class Implementation { 
+// Base class for all components. Provides config parsing, parent-child
+// hierarchy, stats collection, and logging. Subclassed by every interface
+// and implementation in the factory system.
+class Implementation {
   friend class Factory;
-  template<class T> friend class TopLevel;
+  template <class T>
+  friend class TopLevel;
 
-  protected:
-    const YAML::Node m_config;    // Raw YAML configurations
+ protected:
+  const ConfigNode m_config;
 
-    const std::string m_ifce_name;    // Name of the interface
-    const std::string m_name;         // Name of the implementation
-    const std::string m_desc;         // Description of the implementation
-    std::string m_id;                 // Identifier to distinguish between multiple instances of the same implementation.
+  const std::string m_ifce_name;
+  const std::string m_name;
+  std::string m_id;
 
-    Implementation* m_parent;                   // The pointer to the parent implementation object
-    std::vector<Implementation*> m_children;    // A vector of pointers to the child implementation objects.
+  Implementation* m_parent;
+  std::vector<std::unique_ptr<Implementation>> m_children;
 
-    Params m_params;          // The parameters of the implementation
-    Stats m_stats;            // All statistics of the implementation are held here.
-    Logger_t m_logger;        // Pointer to an pdlog logger.
+  Stats m_stats;
+  Logger m_logger;
 
+ public:
+  Implementation(const ConfigNode& config, std::string ifce_name, std::string name, Implementation* parent)
+      : m_config(config),
+        m_ifce_name(ifce_name),
+        m_name(name),
+        m_id(config["id"].as<std::string>("_default_id")),
+        m_parent(parent),
+        m_logger(Logger(name)){};
 
-  public:
-    Implementation(const YAML::Node& config, std::string ifce_name, std::string name, std::string desc, Implementation* parent):
-    m_config(config), 
-    m_ifce_name(ifce_name), m_name(name), m_desc(desc), m_id(config["id"].as<std::string>("_default_id")), 
-    m_parent(parent), m_params(config) {};
+  Implementation(const ConfigNode& config, std::string ifce_name, std::string name, std::string id,
+                 Implementation* parent)
+      : m_config(config), m_ifce_name(ifce_name), m_name(name), m_id(id), m_parent(parent), m_logger(Logger(name)){};
 
-    Implementation(const YAML::Node& config, std::string ifce_name, std::string name, std::string desc, std::string id, Implementation* parent):
-    m_config(config), 
-    m_ifce_name(ifce_name), m_name(name), m_desc(desc), m_id(id), 
-    m_parent(parent), m_params(config) {};
+  virtual ~Implementation(){};
 
-    Implementation(std::string id, Implementation* parent):
-    m_id(id), m_parent(parent) {};
+  virtual std::string get_name() const = 0;
+  virtual std::string get_ifce_name() const = 0;
+  virtual void init() = 0;
+  virtual void setup(IFrontEnd* frontend, IMemorySystem* memory_system) {
+    return;
+  };
+  // Refresh derived statistics without ending the simulation or closing
+  // outputs. This may be called before every stats dump.
+  virtual void update_stats() {
+    return;
+  };
+  virtual void finalize() {
+    return;
+  };
+  virtual void reset_stats() {
+    return;
+  };
 
+  template <class T>
+  T* cast_parent() {
+    auto* p = dynamic_cast<T*>(m_parent);
+    if (!p) {
+      throw std::runtime_error("Failed to cast parent to the requested type!");
+    }
+    return p;
+  }
 
-    virtual ~Implementation() {};
+  template <class Interface_t>
+  Interface_t* create_child_ifce() {
+    return create_child<Interface_t>(m_config, "");
+  }
 
-    virtual std::string get_name() const = 0;
-    virtual std::string get_desc() const = 0;
-    virtual std::string get_ifce_name() const = 0;
-    virtual std::string to_string() const { return fmt::format("{}::to_string() placeholder", get_name()); };
+  template <class Interface_t>
+  std::vector<Interface_t*> create_child_list(bool required = true) {
+    std::string ifce_name = Interface_t::get_name();
+    std::string list_key = ifce_name + "s";
 
-    /**
-     * @brief     Performs initialization of the implementation object with the supplied configuration.
-     * 
-     */
-    virtual void init() = 0;
-
-    /**
-     * @brief     Setup the implementation that depends on other parts of the system.
-     * 
-     */
-    virtual void setup(IFrontEnd* frontend, IMemorySystem* memory_system) { return; };
-
-    /**
-     * @brief     Things to be done when the simulation ends.
-     * 
-     */
-    virtual void finalize() { return; };
-
-
-    template<class Interface_t>
-    Interface_t* cast_parent() {
-      if (dynamic_cast<Interface_t*>(m_parent)) {
-        return dynamic_cast<Interface_t*>(m_parent);
-      } else {
-        throw ConfigurationError("The parent is not an implementation of {}!", Interface_t::get_name());
-        return nullptr; 
+    ConfigNode list_node = m_config[list_key];
+    if (!list_node || !list_node.is_sequence()) {
+      if (required) {
+        throw std::runtime_error(ifce_name + " list ('" + list_key + "') is required!");
       }
+      return {};
     }
 
-
-    template<class Interface_t>
-    Interface_t* create_child_ifce(const YAML::Node& config) {
-      return create_child<Interface_t>(config, "");
-    }
-
-    template<class Interface_t>
-    Interface_t* create_child_ifce() {
-      return create_child<Interface_t>(m_config, "");
-    }
-
-
-    template<class Interface_t, class Implementation_t>
-    Implementation_t* create_child_impl(const YAML::Node& config) {
-      std::string impl_name = Implementation_t::m_name;
-      Interface_t* ifce = create_child<Interface_t>(config, impl_name);
-      Implementation_t* impl = dynamic_cast<Implementation_t*>(ifce);
-      if (impl == nullptr) {
-        throw ConfigurationError("Failed to convert  {}!", Interface_t::get_name());
-        return nullptr; 
-      }
-      return impl;
-    }
-
-    template<class Interface_t, class Implementation_t>
-    Implementation_t* create_child_impl() {
-      return create_child_impl<Interface_t, Implementation_t>(m_config);
-    }
-
-
-    template <typename T>
-    _ParamChainer<T> param(std::string param_name) { return m_params._param<T>(param_name); };
-    template <typename T>
-    _ParamChainer<T> param(std::string_view param_name) { return param<T>(std::string(param_name)); };
-    template <typename T>
-    _ParamChainer<T> param(const char* param_name) { return param<T>(std::string(param_name)); };
-
-    _ParamGroupChainer param_group(std::string group_name) { return m_params._group(group_name); };
-  
-    template <typename T>
-    StatWrapper<T>& register_stat(T& val) { StatWrapper<T>* s = new StatWrapper<T>(val, *this, m_stats); return *s; };
-    template <typename T>
-    StatWrapper<T>& register_stat(std::vector<T>& val) { StatWrapper<T>* s = new StatWrapper<T>(val, *this, m_stats); return *s; };
-    bool has_stats() { return !m_stats.is_empty(); };
-    /**
-     * @brief    Recursively print the stats of myself and all my childs
-     * 
-     */
-    virtual void print_stats(YAML::Emitter& emitter) { 
-      emitter << YAML::Key << get_ifce_name();
-      emitter << YAML::Value;
-      emitter << YAML::BeginMap;
-        // Print my implementation name
-        emitter << YAML::Key << "impl";
-        emitter << YAML::Value << get_name();
-
-        // Print my id if existent
-        if (get_id() != "_default_id") {
-          emitter << YAML::Key << "id";
-          emitter << YAML::Value << get_id();
-        }
-
-        // Print all my stats
-        emitter << m_stats;
-        // Print all my children
-        for (auto child_impl : m_children) {
-          if (child_impl->has_stats()) {
-            // TODO: Is this a bug in yaml-cpp that I have to emit NewLine twice?
-            emitter << YAML::Newline;
-            emitter << YAML::Newline;
-          }
-          child_impl->print_stats(emitter);
-        }
-      emitter << YAML::EndMap;
-      emitter << YAML::Newline;
-    };
-
-    std::string get_id() const { return m_id; };
-    void set_id(std::string id) { m_id = id; };
-
-    void set_parent(Implementation* parent) { m_parent = parent; };
-    void add_child(Implementation* child) { m_children.push_back(child); };
-
-  private:
-    template<class Interface_t>
-    Interface_t* create_child(const YAML::Node& config, std::string desired_impl_name) {
-      std::string ifce_name = Interface_t::get_name();
-
-      // Check if the interface is registered in the factory
-      bool interface_registered = Factory::query_interface(ifce_name);
-      if (!interface_registered) {
-        throw ConfigurationError("Interface {} is not registered!", ifce_name);
-        return nullptr;
-      }
-
-      // Check if the configuraiton node contains the interface
-      const YAML::Node& child_config = config[ifce_name];
-      if (!child_config) {
-        throw ConfigurationError("Interface {} is not found in the configuration!", ifce_name);
-        return nullptr; 
-      }
-
-      // Check if an implementation is given and matches the desired
+    std::vector<Interface_t*> result;
+    for (const auto& entry : list_node.seq()) {
+      ConfigNode child_config = entry;
       std::string impl_name = child_config["impl"].as<std::string>("");
-      if (impl_name == "") {
-        throw ConfigurationError("No implementation specified for interface {}!", ifce_name);
-        return nullptr; 
+      if (impl_name.empty()) {
+        throw std::runtime_error("No impl specified for " + ifce_name + " list entry!");
       }
-      if (desired_impl_name != "" && desired_impl_name != impl_name) {
-        throw ConfigurationError("Specified implementation {} is different from the desired {}!", impl_name, desired_impl_name);
-        return nullptr; 
-      }
-
-      Implementation* impl = Factory::create_implementation(ifce_name, impl_name, config, this);
+      ConfigNode wrapper(ConfigNode::Map{{ifce_name, child_config}});
+      Implementation* impl = Factory::create_implementation(ifce_name, impl_name, wrapper, this);
       add_child(impl);
+      auto* typed = dynamic_cast<Interface_t*>(impl);
+      if (!typed) {
+        throw std::runtime_error("Failed to cast " + impl_name + " to " + ifce_name);
+      }
+      result.push_back(typed);
+    }
+    return result;
+  }
 
-      if (dynamic_cast<Interface_t*>(impl)) {
-        return dynamic_cast<Interface_t*>(impl);
+  template <typename T>
+  ParamReader<T> param(std::string param_name) {
+    return {m_config, std::move(param_name), m_name};
+  };
+
+  virtual void print_stats(std::ostream& os, int indent = 0) {
+    std::string pad(indent, ' ');
+    os << pad << get_ifce_name() << ":\n";
+    print_stats_body(os, indent + 2);
+    os << "\n";
+  };
+
+  ConfigNode collect_stats() const {
+    ConfigNode::Map result;
+    result["impl"] = ConfigNode(get_name());
+    if (get_id() != "_default_id") {
+      result["id"] = ConfigNode(get_id());
+    }
+    for (auto& [k, v] : m_stats.collect()) {
+      result[k] = std::move(v);
+    }
+
+    // Count children per interface name to detect lists
+    std::map<std::string, int> ifce_counts;
+    for (auto& child_impl : m_children) {
+      ifce_counts[child_impl->get_ifce_name()]++;
+    }
+
+    for (auto& child_impl : m_children) {
+      auto key = child_impl->get_ifce_name();
+      auto child_stats = child_impl->collect_stats();
+      if (ifce_counts[key] > 1) {
+        // Multiple children with same interface -> collect into list
+        auto it = result.find(key);
+        if (it == result.end()) {
+          ConfigNode::Seq seq;
+          seq.push_back(std::move(child_stats));
+          result[key] = ConfigNode(std::move(seq));
+        } else {
+          it->second.push_back(std::move(child_stats));
+        }
       } else {
-        throw ConfigurationError("Could not convert a pointer to {} to a pointer to {}!", impl_name, ifce_name);
-        return nullptr; 
+        result[key] = std::move(child_stats);
       }
     }
+    return ConfigNode(std::move(result));
+  }
+
+  std::string get_id() const {
+    return m_id;
+  };
+  void set_id(std::string id) {
+    m_id = id;
+  };
+
+  void set_parent(Implementation* parent) {
+    m_parent = parent;
+  };
+  void add_child(Implementation* child) {
+    m_children.emplace_back(child);
+  };
+
+ private:
+  void print_stats_body(std::ostream& os, int indent) {
+    std::string pad(indent, ' ');
+    os << pad << "impl: " << get_name() << "\n";
+    if (get_id() != "_default_id") {
+      os << pad << "id: " << get_id() << "\n";
+    }
+    m_stats.print(os, indent);
+
+    std::map<std::string, int> ifce_counts;
+    std::vector<std::string> ifce_order;
+    for (auto& child_impl : m_children) {
+      const auto& key = child_impl->get_ifce_name();
+      if (ifce_counts[key] == 0) {
+        ifce_order.push_back(key);
+      }
+      ifce_counts[key]++;
+    }
+
+    for (const auto& key : ifce_order) {
+      if (ifce_counts[key] == 1) {
+        auto& child_impl = *std::find_if(
+            m_children.begin(), m_children.end(),
+            [&key](const auto& child) { return child->get_ifce_name() == key; });
+        if (!child_impl->m_stats.empty()) {
+          os << "\n";
+        }
+        child_impl->print_stats(os, indent);
+      } else {
+        os << "\n";
+        os << pad << key << ":\n";
+        for (auto& child_impl : m_children) {
+          if (child_impl->get_ifce_name() != key) {
+            continue;
+          }
+          os << pad << "  -\n";
+          child_impl->print_stats_body(os, indent + 4);
+          os << "\n";
+        }
+      }
+    }
+  };
+
+  template <class Interface_t>
+  Interface_t* create_child(const ConfigNode& config, std::string desired_impl_name) {
+    std::string ifce_name = Interface_t::get_name();
+
+    if (!Factory::query_interface(ifce_name)) {
+      throw std::runtime_error("Interface " + ifce_name + " is not registered!");
+    }
+
+    ConfigNode child_config = config[ifce_name];
+    if (!child_config) {
+      throw std::runtime_error("Interface " + ifce_name + " is not found in the configuration!");
+    }
+
+    std::string impl_name = child_config["impl"].as<std::string>("");
+    if (impl_name.empty()) {
+      throw std::runtime_error("No implementation specified for interface " + ifce_name + "!");
+    }
+    if (!desired_impl_name.empty() && desired_impl_name != impl_name) {
+      throw std::runtime_error("Specified implementation " + impl_name + " is different from the desired " +
+                               desired_impl_name + "!");
+    }
+
+    Implementation* impl = Factory::create_implementation(ifce_name, impl_name, config, this);
+    add_child(impl);
+
+    auto* result = dynamic_cast<Interface_t*>(impl);
+    if (!result) {
+      throw std::runtime_error("Could not convert a pointer to " + impl_name + " to a pointer to " + ifce_name + "!");
+    }
+    return result;
+  }
 };
 
+#define RAMULATOR_REGISTER_INTERFACE(_ifce_class, _name) \
+ public:                                                 \
+  virtual ~_ifce_class() = default;                      \
+  Implementation* m_impl = nullptr;                      \
+  static std::string get_name() {                        \
+    return _name;                                        \
+  };                                                     \
+                                                         \
+ protected:                                              \
+  inline static const std::string m_ifce_name = _name;   \
+  static inline bool registered = Factory::register_interface(_name);
 
-/**
- * @brief     Macro for registering an interface class to the factory.
- */
-#define RAMULATOR_REGISTER_INTERFACE(_ifce_class, _name, _desc) \
-  public: \
-  virtual ~_ifce_class() = default; \
-  Implementation* m_impl = nullptr; \
-  static std::string get_name() { return _name; }; \
-  static std::string get_desc() { return _desc; }; \
-  protected: \
-  inline static const std::string m_ifce_name = _name; \
-  inline static const std::string m_ifce_desc = _desc; \
-  static inline bool registered = Factory::register_interface(_name, _desc);
+#define RAMULATOR_REGISTER_IMPLEMENTATION(_ifce_class, _impl_class, _name)                      \
+ public:                                                                                        \
+  inline static const std::string m_ifce_name = _ifce_class::get_name();                        \
+  inline static const std::string m_name = _name;                                               \
+                                                                                                \
+ protected:                                                                                     \
+  std::string get_name() const override {                                                       \
+    return _name;                                                                               \
+  };                                                                                            \
+  std::string get_ifce_name() const override {                                                  \
+    return _ifce_class::get_name();                                                             \
+  };                                                                                            \
+  _impl_class(const ConfigNode& config, Implementation* parent)                                 \
+      : Implementation(config, _ifce_class::get_name(), _name, parent) {                        \
+    _ifce_class::m_impl = this;                                                                 \
+    init();                                                                                     \
+  };                                                                                            \
+  static Implementation* make_##_impl_class(const ConfigNode& config, Implementation* parent) { \
+    return new _impl_class(config, parent);                                                     \
+  };                                                                                            \
+  static inline bool registered = Factory::register_implementation(_ifce_class::get_name(), _name, make_##_impl_class);
 
+#define RAMULATOR_REGISTER_IMPLEMENTATION_DERIVED(_ifce_class, _impl_class, _base_class, _name) \
+ public:                                                                                        \
+  inline static const std::string m_ifce_name = _ifce_class::get_name();                        \
+  inline static const std::string m_name = _name;                                               \
+                                                                                                \
+ protected:                                                                                     \
+  std::string get_name() const override {                                                       \
+    return _name;                                                                               \
+  };                                                                                            \
+  std::string get_ifce_name() const override {                                                  \
+    return _ifce_class::get_name();                                                             \
+  };                                                                                            \
+  _impl_class(const ConfigNode& config, Implementation* parent) : _base_class(config, parent) { \
+    _ifce_class::m_impl = this;                                                                 \
+    init();                                                                                     \
+  };                                                                                            \
+  static Implementation* make_##_impl_class(const ConfigNode& config, Implementation* parent) { \
+    return new _impl_class(config, parent);                                                     \
+  };                                                                                            \
+  static inline bool registered = Factory::register_implementation(_ifce_class::get_name(), _name, make_##_impl_class);
 
-/**
- * @brief     Macro for registering an implementation class to the factory.
- * 
- */
-#define RAMULATOR_REGISTER_IMPLEMENTATION(_ifce_class, _impl_class, _name, _desc) \
-  public:\
-  inline static const std::string m_ifce_name = _ifce_class::get_name();\
-  inline static const std::string m_name = _name;\
-  inline static const std::string m_desc = _desc;\
-  protected: \
-  std::string get_name() const override { return _name; }; \
-  std::string get_desc() const override { return _desc; }; \
-  std::string get_ifce_name() const override { return _ifce_class::get_name(); }; \
-  _impl_class(const YAML::Node& config, Implementation* parent) : Implementation(config, _ifce_class::get_name(), _name, _desc, parent) {\
-    _ifce_class::m_impl = this; \
-    m_params.set_impl_name(_name); \
-    init(); \
-  }; \
-  static Implementation* make_ ## _impl_class(const YAML::Node& config, Implementation* parent) { return new _impl_class(config, parent); }; \
-  static inline bool registered = Factory::register_implementation(_ifce_class::get_name(), _name, _desc, make_ ## _impl_class);
-
-
-template <class T> 
+template <class T>
 class TopLevel {
-  protected:
-    std::vector<Implementation*> m_components;
+ protected:
+  std::vector<Implementation*> m_components;
 
-  public:
-    void gather_components() {
-      T* derived = static_cast<T*>(this);
-      Implementation* impl = dynamic_cast<Implementation*>(derived);
-      if (impl == nullptr) {
-        throw ConfigurationError("Error converting a frontend interface to an implementation!");
-      }
-      std::queue<Implementation*> queue;
-      for (auto child : impl->m_children) {
-        queue.push(child);
-        derived->m_components.push_back(child);
-      }
-
-      while (!queue.empty()) {
-        Implementation* curr = queue.front();
-        queue.pop();
-        for (auto child : curr->m_children) {
-          queue.push(child);
-          derived->m_components.push_back(child);
-        }
-      }
+ public:
+  void gather_components() {
+    T* derived = static_cast<T*>(this);
+    Implementation* impl = dynamic_cast<Implementation*>(derived);
+    if (impl == nullptr) {
+      throw std::runtime_error("Error converting a frontend interface to an implementation!");
+    }
+    std::queue<Implementation*> queue;
+    for (auto& child : impl->m_children) {
+      queue.push(child.get());
+      derived->m_components.push_back(child.get());
     }
 
-    template <class Ifce_t> 
-    Ifce_t* get_ifce(std::string desired_id = "") {
-      for (auto component : m_components) {
-        Ifce_t* target = dynamic_cast<Ifce_t*>(component);
-        if (target != nullptr) {
-          if (desired_id == "") {
-            return target;
-          } else if (component->get_id() == desired_id) {
-            return target;
-          }
-        }
+    while (!queue.empty()) {
+      Implementation* curr = queue.front();
+      queue.pop();
+      for (auto& child : curr->m_children) {
+        queue.push(child.get());
+        derived->m_components.push_back(child.get());
       }
-
-      throw ConfigurationError("Cannot get Interface {}", Ifce_t::get_name());
     }
+  }
 
-    template <class Impl_t> 
-    Impl_t* get_impl(std::string desired_id = "") {
-      for (auto component : m_components) {
-        Impl_t* target = dynamic_cast<Impl_t*>(component);
-        if (target != nullptr) {
-          if (desired_id == "") {
-            return target;
-          } else if (component->get_id() == desired_id) {
-            return target;
-          }
-        }
-      }
-      throw ConfigurationError("Cannot get Implementation {}", Impl_t::m_name());
-    }
-
-  private:
-    TopLevel(){};
-    friend T;
+ private:
+  TopLevel(){};
+  friend T;
 };
 
-}        // namespace Ramulator
+}  // namespace Ramulator
 
-#endif   // RAMULATOR_BASE_BASE_H
+// Child interface creation macro — both creates the child AND serves as codegen marker.
+// Codegen parses these to auto-generate Child("...") descriptors in Python wrappers.
+//
+// Usage:
+//   RAMULATOR_CREATE_CHILD(m_translation, ITranslation);
+//   RAMULATOR_CREATE_CHILD(m_addr_mapper, IAddrMapper);
+#define RAMULATOR_CREATE_CHILD(var, interface, ...) var = create_child_ifce<interface>(__VA_ARGS__)
+
+// Child list creation macro — creates a list of children AND serves as codegen marker.
+// Codegen parses these to auto-generate ChildList("...") descriptors in Python wrappers.
+//
+// Usage:
+//   RAMULATOR_CREATE_CHILD_LIST(m_controllers, IController);
+#define RAMULATOR_CREATE_CHILD_LIST(var, interface) var = create_child_list<interface>()
+
+// Optional child list — returns empty vector when the config key is absent.
+// Same codegen behavior as RAMULATOR_CREATE_CHILD_LIST (generates ChildList descriptor).
+//
+// Usage:
+//   RAMULATOR_CREATE_OPTIONAL_CHILD_LIST(m_plugins, IControllerPlugin);
+#define RAMULATOR_CREATE_OPTIONAL_CHILD_LIST(var, interface) var = create_child_list<interface>(false)
+
+#endif  // RAMULATOR_BASE_BASE_H

@@ -1,186 +1,52 @@
 #ifndef RAMULATOR_BASE_REQUEST_H
 #define RAMULATOR_BASE_REQUEST_H
 
-#include <list>
+#include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
-#include "ProjectConfiguration.h" // User file
-#include "Ramulator2/base/base.h"
+#include "Ramulator2/base/type.h"
 
-#if (USER_CODES == ENABLE)
-#include <array>
+namespace Ramulator {
 
-#include "ChampSim/champsim_constants.h"
-#include "ChampSim/channel.h"
+struct Request {
+  Addr_t addr = -1;
+  Addr_t intra_channel_addr = -1;  // Flat address with channel bits stripped
+  AddrVec_t addr_vec{};
 
-namespace Ramulator
-{
+  // Universal built-in external request types — always Read = 0, Write = 1.
+  // Additional non-negative ids may exist as metadata for future extensions.
+  struct Type {
+    enum : int { Read = 0, Write = 1 };
+  };
 
-struct Request
-{
-    Addr_t addr = -1;
-    AddrVec_t addr_vec {};
+  int type_id = -1;        // Request type. -1 is the convention for internal maintenance/direct-command requests.
+  int source_id = -1;      // Source identifier (e.g., which core)
+  int ingress_id = -1;     // External ingress identifier (e.g., gem5 memory port)
 
-    // Basic request id convention
-    // 0 = Read, 1 = Write. The device spec defines all others
-    struct Type
-    {
-        enum : int
-        {
-            Read = 0,
-            Write,
-        };
-    };
+  int size_bytes = -1;     // Request size in bytes. Must be set explicitly by the frontend.
 
-    int type_id                   = -1; // An identifier for the type of the request
-    int source_id                 = -1; // An identifier for where the request is coming from (e.g., which core)
+  int command = -1;        // Current command to issue to progress the request
+  int final_command = -1;  // Terminal command needed to complete the request
+  bool is_stat_updated = false;
 
-    int command                   = -1;    // The command that need to be issued to progress the request
-    int final_command             = -1;    // The final command that is needed to finish the request
-    bool is_stat_updated          = false; // Memory controller stats
+  Clk_t arrive = -1;  // Clock cycle when the request arrives at the memory controller
+  Clk_t depart = -1;  // Clock cycle when the request departs the memory controller
 
-    Clk_t arrive                  = -1; // Clock cycle when the request arrive at the memory controller
-    Clk_t depart                  = -1; // Clock cycle when the request depart the memory controller
+  std::function<void(Request&)> callback;
 
-    std::array<int, 4> scratchpad = {0}; // A scratchpad for the request
+  // Tag type to disambiguate the internal-command constructor from the type_id one.
+  struct Cmd_t {};
+  static constexpr Cmd_t Cmd{};
 
-    std::function<void(Request&)> callback;
-
-#if (RAMULATOR2 == ENABLE)
-    // ChampSim's memory controller's packet
-    DRAM_CHANNEL::request_type packet;
-#endif /* RAMULATOR */
-
-    std::array<uint8_t, BLOCK_SIZE> data = {0}; // a cache line
-    uint8_t memory_id                    = NUMBER_OF_MEMORIES;
-
-    void* m_payload                      = nullptr; // Point to a generic payload
-
-    /* Member functions */
-
-    Request(Addr_t addr, int type);
-    Request(AddrVec_t addr_vec, int type);
-    Request(Addr_t addr, int type, int source_id, std::function<void(Request&)> callback);
-    Request(Addr_t addr, int type, int source_id, std::function<void(Request&)> callback, uint8_t memory_id);
-
-#if (RAMULATOR2 == ENABLE)
-    // This instructor is used for ChampSim's memory controller
-    Request(Addr_t addr, int type, int source_id, std::function<void(Request&)> callback, DRAM_CHANNEL::request_type packet, uint8_t memory_id);
-#endif /* RAMULATOR */
+  Request() = default;
+  Request(Addr_t addr, int type);
+  Request(AddrVec_t addr_vec, int type);
+  Request(Addr_t addr, int type, int source_id, std::function<void(Request&)> callback);
+  Request(AddrVec_t addr_vec, Cmd_t, int final_cmd);  // internal commands (refresh, row close, etc.)
 };
 
-struct ReqBuffer
-{
-    std::list<Request> buffer;
-    size_t max_size = 32;
+}  // namespace Ramulator
 
-    using iterator  = std::list<Request>::iterator;
-
-    iterator begin() { return buffer.begin(); };
-
-    iterator end() { return buffer.end(); };
-
-    size_t size() const { return buffer.size(); }
-
-    bool enqueue(const Request& request)
-    {
-        if (buffer.size() <= max_size)
-        {
-            buffer.push_back(request);
-            return true;
-        }
-        else
-        {
-            return false;
-        }
-    }
-
-    void remove(iterator it)
-    {
-        buffer.erase(it);
-    }
-};
-
-} // namespace Ramulator
-
-#else
-/* Original code of Ramulator */
-
-namespace Ramulator
-{
-
-struct Request
-{
-    Addr_t addr = -1;
-    AddrVec_t addr_vec {};
-
-    // Basic request id convention
-    // 0 = Read, 1 = Write. The device spec defines all others
-    struct Type
-    {
-        enum : int
-        {
-            Read = 0,
-            Write,
-        };
-    };
-
-    int type_id                   = -1; // An identifier for the type of the request
-    int source_id                 = -1; // An identifier for where the request is coming from (e.g., which core)
-
-    int command                   = -1;    // The command that need to be issued to progress the request
-    int final_command             = -1;    // The final command that is needed to finish the request
-    bool is_stat_updated          = false; // Memory controller stats
-
-    Clk_t arrive                  = -1; // Clock cycle when the request arrive at the memory controller
-    Clk_t depart                  = -1; // Clock cycle when the request depart the memory controller
-
-    std::array<int, 4> scratchpad = {0}; // A scratchpad for the request
-
-    std::function<void(Request&)> callback;
-
-    void* m_payload = nullptr; // Point to a generic payload
-
-    Request(Addr_t addr, int type);
-    Request(AddrVec_t addr_vec, int type);
-    Request(Addr_t addr, int type, int source_id, std::function<void(Request&)> callback);
-};
-
-struct ReqBuffer
-{
-    std::list<Request> buffer;
-    size_t max_size = 32;
-
-    using iterator  = std::list<Request>::iterator;
-
-    iterator begin() { return buffer.begin(); };
-
-    iterator end() { return buffer.end(); };
-
-    size_t size() const { return buffer.size(); }
-
-    bool enqueue(const Request& request)
-    {
-        if (buffer.size() <= max_size)
-        {
-            buffer.push_back(request);
-            return true;
-        }
-        else
-        {
-            return false;
-        }
-    }
-
-    void remove(iterator it)
-    {
-        buffer.erase(it);
-    }
-};
-
-} // namespace Ramulator
-
-#endif /* USER_CODES */
-
-#endif // RAMULATOR_BASE_REQUEST_H
+#endif  // RAMULATOR_BASE_REQUEST_H

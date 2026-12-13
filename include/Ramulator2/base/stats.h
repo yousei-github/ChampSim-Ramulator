@@ -1,103 +1,72 @@
-#ifndef     RAMULATOR_BASE_STATS_H
-#define     RAMULATOR_BASE_STATS_H
+#ifndef RAMULATOR_BASE_STATS_H
+#define RAMULATOR_BASE_STATS_H
 
-#include <vector>
+#include <functional>
+#include <ostream>
 #include <string>
-#include <variant>
+#include <vector>
 
-#include <spdlog/spdlog.h>
-#include <yaml-cpp/yaml.h>
-
-#include "ProjectConfiguration.h" // User file
-
-#include "Ramulator2/base/type.h"
-#include "Ramulator2/base/exception.h"
-
+#include "Ramulator2/base/config_node.h"
 
 namespace Ramulator {
 
-class Implementation;
-class StatWrapperBase {
-  public:
-    virtual void emit_to(YAML::Emitter& emitter) = 0;
-};
-
-template<typename T>
-class StatWrapper;
-
 class Stats {
-  template<typename T>
-  friend class StatWrapper;
-  friend YAML::Emitter& operator << (YAML::Emitter& emitter, const Stats& s);
+  struct Entry {
+    std::string name;
+    std::function<void(std::ostream&, int)> printer;
+    std::function<ConfigNode()> value;
+  };
+  std::vector<Entry> m_entries;
 
-  private:
-    Registry_t<StatWrapperBase*> _registry;
+ public:
+  // Note: add() captures `ref` by reference. The referenced object must outlive
+  // this Stats instance (i.e., stats must be collected before the owner is destroyed).
+  template <typename T>
+  void add(std::string name, const T& ref) {
+    m_entries.push_back(
+        {name,
+         [n = name, &ref](std::ostream& os, int indent) { os << std::string(indent, ' ') << n << ": " << ref << "\n"; },
+         [&ref]() -> ConfigNode { return ConfigNode(ref); }});
+  }
 
-  public:
-    bool is_empty() {
-      return _registry.size() == 0;
+  template <typename T>
+  void add(std::string name, const std::vector<T>& ref) {
+    m_entries.push_back({name,
+                         [n = name, &ref](std::ostream& os, int indent) {
+                           std::string pad(indent, ' ');
+                           os << pad << n << ":\n";
+                           for (const auto& v : ref) {
+                             os << pad << "  - " << v << "\n";
+                           }
+                         },
+                         [&ref]() -> ConfigNode {
+                           ConfigNode seq;
+                           for (const auto& v : ref) {
+                             seq.push_back(ConfigNode(v));
+                           }
+                           return seq;
+                         }});
+  }
+
+  void print(std::ostream& os, int indent) const {
+    for (const auto& e : m_entries) {
+      e.printer(os, indent);
     }
+  }
+
+  ConfigNode::Map collect() const {
+    ConfigNode::Map map;
+    for (const auto& e : m_entries) {
+      map[e.name] = e.value();
+    }
+    return map;
+  }
+
+  bool empty() const {
+    return m_entries.empty();
+  }
 };
 
+}  // namespace Ramulator
 
-template<typename T>
-class StatWrapper : public StatWrapperBase {
-  // static_assert(std::is_arithmetic_v<T>, "Only arithmetic types are allowed for Statistics!");
-
-  private:
-    std::variant<T*, std::vector<T>*> _ref;
-    std::string _name;
-    std::string _desc;
-
-    const Implementation& _impl;
-    Stats& _stats;
-
-  public:
-    StatWrapper(T& val, const Implementation& impl, Stats& stats) : _ref(&val), _impl(impl), _stats(stats) {};
-    StatWrapper(std::vector<T>& val, const Implementation& impl, Stats& stats) : _ref(&val), _impl(impl), _stats(stats) {};
-
-    StatWrapper& name(std::string name) { 
-      _name = name; 
-      if (auto it = _stats._registry.find(name); it != _stats._registry.end()) {
-        throw ConfigurationError("Stat {} of implementation is already registered!", name);    
-      }
-      _stats._registry[name] = this;
-      return *this; 
-    };
-    template <typename... Args>
-    StatWrapper& name(fmt::format_string<Args...> format_str, Args&&... args) { 
-      return name(fmt::format(format_str, std::forward<Args>(args)...));
-    };
-    
-    StatWrapper& desc(std::string desc) { _desc = desc; return *this; };
-
-    void emit_to(YAML::Emitter& emitter) override {
-      if        (std::holds_alternative<T*>(_ref)) {
-        emitter << YAML::Key << _name;
-        emitter << YAML::Value << *(std::get<T*>(_ref));
-        if (!_desc.empty()) {
-          emitter << YAML::Comment(_desc);
-        }
-      } else if (std::holds_alternative<std::vector<T>*>(_ref)) {
-        emitter << YAML::Key << _name;
-        if (!_desc.empty()) {
-          emitter << YAML::Comment(_desc);
-        }
-        emitter << YAML::Value <<  YAML::BeginSeq;
-#if (USER_CODES == ENABLE)
-        for (const auto& _val : *(std::get<std::vector<T>*>(_ref))) {
-#else
-        for (const auto _val : *(std::get<std::vector<T>*>(_ref))) {
-#endif
-          emitter << _val;
-        }
-        emitter << YAML::EndSeq;
-      }
-
-    };
-};
-
-}        // namespace Ramulator
-
-
-#endif   // RAMULATOR_BASE_STATS_H
+#endif  // RAMULATOR_BASE_STATS_H

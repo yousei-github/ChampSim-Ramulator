@@ -1,14 +1,20 @@
 target_sources(${CHAMPSIM_TARGET}
     PRIVATE
+    device.cpp
+    dram_spec.cpp
     impl/DDR3.cpp
     impl/DDR4.cpp
-    impl/DDR4-RVRR.cpp
-    impl/DDR4-VRR.cpp
+    impl/DDR4_VRR.cpp
     impl/DDR5.cpp
-    impl/DDR5-RVRR.cpp
-    impl/DDR5-VRR.cpp
+    impl/DDR5_RFM.cpp
+    impl/DDR5_RFM_VRR.cpp
+    impl/DDR5_VRR.cpp
     impl/GDDR6.cpp
-    impl/HBM.cpp
+    impl/GDDR7.cpp
+    impl/HBM1.cpp
     impl/HBM2.cpp
     impl/HBM3.cpp
-    impl/LPDDR5.cpp)
+    impl/HBM4.cpp
+    impl/LPDDR5.cpp
+    impl/LPDDR6.cpp
+    node.cpp)

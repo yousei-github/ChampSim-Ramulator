@@ -1,13 +1,14 @@
-#include <filesystem>
-#include <iostream>
-#include <fstream>
-
-#include <spdlog/spdlog.h>
-
-#include "Ramulator2/base/exception.h"
-#include "Ramulator2/base/utils.h"
 #include "Ramulator2/frontend/impl/processor/simpleO3/core.h"
+
+#include <filesystem>
+#include <fmt/format.h>
+#include <fstream>
+#include <iostream>
+
+#include "Ramulator2/base/utils.h"
 #include "Ramulator2/frontend/impl/processor/simpleO3/llc.h"
+
+#include "ProjectConfiguration.h" // User file
 
 namespace Ramulator {
 
@@ -16,12 +17,12 @@ namespace fs = std::filesystem;
 SimpleO3Core::Trace::Trace(std::string file_path_str) {
   fs::path trace_path(file_path_str);
   if (!fs::exists(trace_path)) {
-    throw ConfigurationError("Trace {} does not exist!", file_path_str);
+    throw std::runtime_error(fmt::format("Trace {} does not exist!", file_path_str));
   }
 
   std::ifstream trace_file(trace_path);
   if (!trace_file.is_open()) {
-    throw ConfigurationError("Trace {} cannot be opened!", file_path_str);
+    throw std::runtime_error(fmt::format("Trace {} cannot be opened!", file_path_str));
   }
 
   std::string line;
@@ -30,17 +31,13 @@ SimpleO3Core::Trace::Trace(std::string file_path_str) {
     tokenize(tokens, line, " ");
 
     int num_tokens = tokens.size();
-#if (USER_CODES == ENABLE)
-    if ((num_tokens != 2) & (num_tokens != 3)) {
-#else
-    if (num_tokens != 2 & num_tokens != 3) {
-#endif
-      throw ConfigurationError("Trace {} format invalid!", file_path_str);
+    if (num_tokens != 2 && num_tokens != 3) {
+      throw std::runtime_error(fmt::format("Trace {} format invalid!", file_path_str));
     }
     int bubble_count = std::stoi(tokens[0]);
     Addr_t load_addr = std::stoll(tokens[1]);
 
-    bool has_store = num_tokens == 2 ? false : true; 
+    bool has_store = num_tokens == 2 ? false : true;
     if (has_store) {
       Addr_t store_addr = std::stoll(tokens[2]);
       m_trace.push_back({bubble_count, load_addr, store_addr});
@@ -59,10 +56,8 @@ const SimpleO3Core::Trace::Inst& SimpleO3Core::Trace::get_next_inst() {
   return inst;
 }
 
-
-SimpleO3Core::InstWindow::InstWindow(int ipc, int depth):
-m_ipc(ipc), m_depth(depth),
-m_ready_list(depth, false), m_addr_list(depth, -1) {};
+SimpleO3Core::InstWindow::InstWindow(int ipc, int depth)
+    : m_ipc(ipc), m_depth(depth), m_ready_list(depth, false), m_addr_list(depth, -1){};
 
 bool SimpleO3Core::InstWindow::is_full() {
   return m_load == m_depth;
@@ -77,12 +72,15 @@ void SimpleO3Core::InstWindow::insert(bool ready, Addr_t addr) {
 }
 
 int SimpleO3Core::InstWindow::retire() {
-  if (m_load == 0) return 0;
+  if (m_load == 0) {
+    return 0;
+  }
 
   int num_retired = 0;
   while (m_load > 0 && num_retired < m_ipc) {
-    if (!m_ready_list.at(m_tail_idx))
+    if (!m_ready_list.at(m_tail_idx)) {
       break;
+    }
 
     m_tail_idx = (m_tail_idx + 1) % m_depth;
     m_load--;
@@ -92,7 +90,9 @@ int SimpleO3Core::InstWindow::retire() {
 }
 
 void SimpleO3Core::InstWindow::set_ready(Addr_t addr) {
-  if (m_load == 0) return;
+  if (m_load == 0) {
+    return;
+  }
 
   int index = m_tail_idx;
   for (int i = 0; i < m_load; i++) {
@@ -106,12 +106,26 @@ void SimpleO3Core::InstWindow::set_ready(Addr_t addr) {
   }
 }
 
-SimpleO3Core::SimpleO3Core(int id, int ipc, int depth, size_t num_expected_insts, std::string trace_path, ITranslation* translation, SimpleO3LLC* llc):
+SimpleO3Core::SimpleO3Core(const Clk_t& clk, int id, int ipc, int depth, size_t num_expected_insts,
+                           std::string trace_path, ITranslation* translation, SimpleO3LLC* llc)
 #if (USER_CODES == ENABLE)
-m_id(id), m_trace(trace_path), m_window(ipc, depth), m_translation(translation), m_llc(llc), m_num_expected_insts(num_expected_insts) {
+    // Reordered to match the declaration order in core.h (-Wreorder, strict preset).
+    : m_clk(clk),
+      m_id(id),
+      m_trace(trace_path),
+      m_window(ipc, depth),
+      m_translation(translation),
+      m_llc(llc),
+      m_num_expected_insts(num_expected_insts) {
 #else
-m_id(id), m_window(ipc, depth), m_trace(trace_path), m_num_expected_insts(num_expected_insts), m_translation(translation), m_llc(llc) {
-#endif
+    : m_clk(clk),
+      m_id(id),
+      m_window(ipc, depth),
+      m_trace(trace_path),
+      m_num_expected_insts(num_expected_insts),
+      m_translation(translation),
+      m_llc(llc) {
+#endif /* USER_CODES */
   // Fetch the instructions and addresses for tick 0
   auto inst = m_trace.get_next_inst();
   m_num_bubbles = inst.bubble_count;
@@ -120,8 +134,6 @@ m_id(id), m_window(ipc, depth), m_trace(trace_path), m_num_expected_insts(num_ex
 }
 
 void SimpleO3Core::tick() {
-  m_clk++;
-
   s_insts_retired += m_window.retire();
   if (!reached_expected_num_insts) {
     if (s_insts_retired >= m_num_expected_insts) {
@@ -186,7 +198,7 @@ void SimpleO3Core::tick() {
   auto inst = m_trace.get_next_inst();
   m_num_bubbles = inst.bubble_count;
   m_load_addr = inst.load_addr;
-  m_writeback_addr = inst.store_addr;      
+  m_writeback_addr = inst.store_addr;
 }
 
 void SimpleO3Core::receive(Request& req) {
@@ -200,4 +212,4 @@ void SimpleO3Core::receive(Request& req) {
   }
 }
 
-}        // namespace Ramulator
+}  // namespace Ramulator

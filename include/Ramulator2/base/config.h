@@ -1,58 +1,34 @@
 #ifndef RAMULATOR_BASE_CONFIG_H
 #define RAMULATOR_BASE_CONFIG_H
 
-#include <filesystem>
-#include <iostream>
-#include <regex>
+#include <string>
 
-#include <spdlog/spdlog.h>
-#include <yaml-cpp/yaml.h>
-
-#include "Ramulator2/base/base.h"
-
+#include "Ramulator2/base/config_node.h"
 
 namespace Ramulator {
 namespace Config {
 
 /**
- * @brief    Load and parse the YAML configuration file for the simulation.
+ * @brief    Load a generated YAML configuration file.
+ *
+ * Expects fully-specified, machine-generated YAML (produced by
+ * `python -m ramulator export`). No preset resolution, no includes,
+ * no parameter overrides.
  *
  * @param    path           Path to the yaml file.
- * @return   YAML::Node     A YAML node containing all configurations.
+ * @return   ConfigNode     A ConfigNode tree containing all configurations.
  */
-YAML::Node parse_config_file(const std::string& path, const std::vector<std::string>& params);
-
-
-namespace Details {
+ConfigNode parse_config_file(const std::string& path);
 
 /**
- * @brief    Load the YAML file and set the current path to the parent path of the file.
- * 
- * @param    path_str       Path to the yaml file.
- * @return   YAML::Node 
- */
-YAML::Node load_config_file(const std::string& path_str);
-
-/**
- * @brief    Traverse the YAML document to load any included YAML files.
+ * @brief    Parse a YAML/JSON configuration string.
  *
- * @param    node           The current root node.
- * @param    verbose        Whether to print every node during the traversal.
+ * Accepts any valid YAML (including JSON, which is a YAML subset).
+ * Used by the gem5 wrapper to receive config built in Python.
  */
-void resolve_included_configs(YAML::Node node);
+ConfigNode parse_config_string(const std::string& yaml_text);
 
-/**
- * @brief    Override the config (add if non-existent) in the YAML file with the command line options.
- *
- * @param    config         Parsed YAML configurations.
- * @param    params         Command line option names and values.
- */
-void override_configs(YAML::Node config, const std::vector<std::string>& params);
+}  // namespace Config
+}  // namespace Ramulator
 
-}    // namespace Details
-}    // namespace Config
-
-
-}        // namespace Ramulator
-
-#endif   // RAMULATOR_BASE_CONFIG_H
+#endif  // RAMULATOR_BASE_CONFIG_H

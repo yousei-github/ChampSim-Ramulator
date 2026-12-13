@@ -1,109 +1,95 @@
-#include <functional>
-#include <limits>
-
-#include "Ramulator2/base/utils.h"
-#include "Ramulator2/frontend/frontend.h"
-#include "Ramulator2/translation/translation.h"
 #include "Ramulator2/frontend/impl/processor/bhO3/bhO3.h"
+
+#include <fmt/format.h>
+
+#include "Ramulator2/base/param.h"
+#include "Ramulator2/base/utils.h"
 #include "Ramulator2/frontend/impl/processor/bhO3/bhcore.h"
 #include "Ramulator2/frontend/impl/processor/bhO3/bhllc.h"
 
 namespace Ramulator {
 
+// BHO3 — BlockHammer-extended OoO frontend. Identical to SimpleO3 except
+// the LLC is a BHO3LLC (which exposes a per-core MSHR-blacklist API),
+// and cores are BHO3Core instances that route their misses through the
+// new LLC. A BlockHammerController can dynamic_cast its frontend to BHO3
+// and call get_llc() to access the blacklist API.
+
 void BHO3::init() {
-  m_clock_ratio = param<uint>("clock_ratio").required();
-  
-  // Core params
-  std::vector<std::string> empty_trace;
-  std::vector<std::string> trace_list = param<std::vector<std::string>>("traces").desc("A list of traces.").required();
-  std::vector<std::string> no_wait_trace_list = param<std::vector<std::string>>("no_wait_traces").desc("Traces that do not block program termination.").default_val(empty_trace);
-  m_num_cores = trace_list.size() + no_wait_trace_list.size();
-  m_num_blocking_cores = trace_list.size();
+  RAMULATOR_PARSE_PARAM(m_clock_ratio, unsigned int, "clock_ratio").required();
+  RAMULATOR_PARSE_PARAM(m_num_expected_insts, int, "num_expected_insts").required();
+  RAMULATOR_PARSE_PARAM(m_num_max_cycles, uint64_t, "num_max_cycles").default_val(0);
+  RAMULATOR_PARSE_PARAM(m_traces, std::vector<std::string>, "traces").required();
+  RAMULATOR_PARSE_PARAM(m_ipc, int, "ipc").default_val(4);
+  RAMULATOR_PARSE_PARAM(m_depth, int, "inst_window_depth").default_val(128);
+  RAMULATOR_PARSE_PARAM(m_llc_latency, int, "llc_latency").default_val(47);
+  RAMULATOR_PARSE_PARAM(m_llc_linesize_bytes, int, "llc_linesize").default_val(64);
+  RAMULATOR_PARSE_PARAM(m_llc_associativity, int, "llc_associativity").default_val(8);
+  RAMULATOR_PARSE_PARAM(m_llc_capacity_str, std::string, "llc_capacity_per_core").default_val("2MB");
+  RAMULATOR_PARSE_PARAM(m_llc_num_mshr_per_core, int, "llc_num_mshr_per_core").default_val(16);
+  RAMULATOR_PARSE_PARAM(m_lat_hist_sens, int, "lat_hist_sens").default_val(0);
+  RAMULATOR_PARSE_PARAM(m_dump_path, std::string, "dump_path").default_val("");
+  // Per-core attacker IDs (matches upstream's is_attacker_per_core list,
+  // re-shaped as the list of attacker core IDs for compactness). Pass
+  // [] to mark no cores as attackers; pass [0, 3] to mark cores 0 and 3.
+  RAMULATOR_PARSE_PARAM(m_attacker_core_ids, std::vector<int>, "attacker_core_ids")
+      .default_val(std::vector<int>{});
 
-  int ipc   = param<int>("ipc").desc("IPC of the SimpleO3 core.").default_val(4);
-  int depth = param<int>("inst_window_depth").desc("Instruction window size of the SimpleO3 core.").default_val(128);
+  m_num_cores = m_traces.size();
+  int llc_capacity_per_core = parse_capacity_str(m_llc_capacity_str);
 
-  int lat_hist_sensitivity = param<int>("lat_hist_sensitivity").default_val(5);
-  std::string lat_dump_path = param<std::string>("lat_dump_path").default_val(std::string(""));
-
-  // LLC params
-  int llc_latency           = param<int>("llc_latency").desc("Aggregated latency of the LLC.").default_val(47);
-  int llc_linesize_bytes    = param<int>("llc_linesize").desc("LLC cache line size in bytes.").default_val(64);
-  int llc_associativity     = param<int>("llc_associativity").desc("LLC set associativity.").default_val(8);
-  int llc_capacity_per_core = parse_capacity_str(param<std::string>("llc_capacity_per_core").desc("LLC capacity per core.").default_val("2MB"));
-  int llc_num_mshr_per_core = param<int>("llc_num_mshr_per_core").desc("Number of LLC MSHR entries per core.").default_val(16);
-  
-  llc_serialize = param<bool>("llc_serialize").desc("Whether to serialize the LLC.").default_val(false);
-  llc_serialization_filename = param<std::string>("llc_serialization_filename").desc("Filename to serialize the LLC.").default_val("llc_serialization");
-  llc_deserialize = param<bool>("llc_deserialize").desc("Whether to deserialize the LLC.").default_val(false);
-  llc_deserialization_filename = param<std::string>("llc_deserialization_filename").desc("Filename to deserialize the LLC.").default_val("llc_serialization");
-
-  // Simulation parameters
-  m_num_expected_insts = param<int>("num_expected_insts").desc("Number of instructions that the frontend should execute.").required();
-  m_num_max_cycles = param<uint64_t>("num_max_cycles").desc("Number of cycles the frontend is allowed to execute.").default_val(std::numeric_limits<uint64_t>::max());
-
-  // Create address translation module
-  m_translation = create_child_ifce<ITranslation>();
-
-  // Create the LLC
-  m_llc = new BHO3LLC(llc_latency, llc_capacity_per_core * m_num_cores, llc_linesize_bytes, llc_associativity, llc_num_mshr_per_core * m_num_cores, m_num_cores);
-  if (llc_deserialize) {
-    if (!std::filesystem::exists(llc_deserialization_filename)) {
-      throw std::runtime_error("LLC deserialization file not found.");
-    }
-    m_llc->deserialize(llc_deserialization_filename);
+  // Build a bool[num_cores] from the attacker-id list.
+  std::vector<bool> is_attacker(m_num_cores, false);
+  for (int id : m_attacker_core_ids) {
+    if (id >= 0 && id < m_num_cores) is_attacker[id] = true;
   }
 
-  // Create the cores
-  std::cout << "Trace ID - Name Mapping:" << std::endl;
+  RAMULATOR_CREATE_CHILD(m_translation, ITranslation);
+
+  m_llc = std::make_unique<BHO3LLC>(m_clk, m_llc_latency,
+                                    llc_capacity_per_core * m_num_cores,
+                                    m_llc_linesize_bytes, m_llc_associativity,
+                                    m_llc_num_mshr_per_core * m_num_cores,
+                                    m_num_cores);
+
   for (int id = 0; id < m_num_cores; id++) {
-    bool is_blocking = id < m_num_blocking_cores;
-    bool is_attacker = !is_blocking;
-    auto& active_list = is_blocking ? trace_list : no_wait_trace_list;
-    auto active_id = is_blocking ? id : (id - m_num_blocking_cores);
-    auto* cur_translate = is_blocking ? m_translation : nullptr;
-    // auto* cur_translate = m_translation;
-    std::cout << "name_trace_" << id << ": " << active_list[active_id] << std::endl;
-    BHO3Core* core = new BHO3Core(id, ipc, depth,
-      m_num_expected_insts, m_num_max_cycles, active_list[active_id],
-      cur_translate, m_llc, lat_hist_sensitivity, lat_dump_path, is_attacker);
-    core->m_callback = [this](Request& req){return this->receive(req);} ;
-    m_cores.push_back(core);
+    auto core = std::make_unique<BHO3Core>(m_clk, id, m_ipc, m_depth, m_num_expected_insts,
+                                           m_num_max_cycles, m_traces[id], m_translation,
+                                           m_llc.get(), m_lat_hist_sens, m_dump_path,
+                                           is_attacker[id]);
+    core->m_callback = [this](Request& req) { return this->receive(req); };
+    m_cores.push_back(std::move(core));
   }
 
-  m_logger = Logging::create_logger("BHO3");
+  m_stats.add("num_expected_insts", m_num_expected_insts);
+  m_stats.add("llc_eviction", m_llc->s_llc_eviction);
+  m_stats.add("llc_read_access", m_llc->s_llc_read_access);
+  m_stats.add("llc_write_access", m_llc->s_llc_write_access);
+  m_stats.add("llc_read_misses", m_llc->s_llc_read_misses);
+  m_stats.add("llc_write_misses", m_llc->s_llc_write_misses);
+  m_stats.add("llc_mshr_unavailable", m_llc->s_llc_mshr_unavailable);
+  m_stats.add("llc_mshr_blacklisted", m_llc->s_llc_mshr_blacklisted);
 
-  // Register the stats
-  register_stat(m_num_expected_insts).name("num_expected_insts");
-  register_stat(m_llc->s_llc_eviction).name("llc_eviction");
-  register_stat(m_llc->s_llc_read_access).name("llc_read_access");
-  register_stat(m_llc->s_llc_write_access).name("llc_write_access");
-  register_stat(m_llc->s_llc_read_misses).name("llc_read_misses");
-  register_stat(m_llc->s_llc_write_misses).name("llc_write_misses");
-  register_stat(m_llc->s_llc_mshr_unavailable).name("llc_mshr_unavailable");
-  register_stat(m_llc->s_llc_mshr_blacklisted).name("llc_mshr_blacklisted");
-  
-#if (USER_CODES == ENABLE)
   for (size_t core_id = 0; core_id < m_cores.size(); core_id++) {
-#else
-  for (int core_id = 0; core_id < m_cores.size(); core_id++) {
-#endif
-    register_stat(m_cores[core_id]->s_cycles_recorded).name("cycles_recorded_core_{}", core_id);
-    register_stat(m_cores[core_id]->s_insts_recorded).name("insts_recorded_core_{}", core_id);
-    register_stat(m_cores[core_id]->s_mem_access_cycles).name("memory_access_cycles_recorded_core_{}", core_id);
-    register_stat(m_cores[core_id]->s_mem_requests_issued).name("memory_requests_recorded_core_{}", core_id);
+    m_stats.add(fmt::format("cycles_recorded_core_{}", core_id), m_cores[core_id]->s_cycles_recorded);
+    m_stats.add(fmt::format("memory_access_cycles_recorded_core_{}", core_id),
+                m_cores[core_id]->s_mem_access_cycles);
+    m_stats.add(fmt::format("insts_recorded_core_{}", core_id), m_cores[core_id]->s_insts_recorded);
+    m_stats.add(fmt::format("mem_requests_issued_core_{}", core_id),
+                m_cores[core_id]->s_mem_requests_issued);
   }
 }
 
 void BHO3::tick() {
   m_clk++;
 
-  if(m_clk % 10000000 == 0) {
-    m_logger->info("Processor Heartbeat {} cycles.", m_clk);
+  constexpr Clk_t kHeartbeatInterval = 10'000'000;
+  if (m_clk % kHeartbeatInterval == 0) {
+    m_logger.info(fmt::format("BHO3 Heartbeat {} cycles.", m_clk));
   }
 
   m_llc->tick();
-  for (auto core : m_cores) {
+  for (auto& core : m_cores) {
     core->tick();
   }
 }
@@ -111,7 +97,6 @@ void BHO3::tick() {
 void BHO3::receive(Request& req) {
   m_llc->receive(req);
 
-  // TODO: LLC latency for the core to receive the request?
   for (auto r : m_llc->m_receive_requests[req.addr]) {
     r.arrive = req.arrive;
     r.depart = req.depart;
@@ -121,32 +106,31 @@ void BHO3::receive(Request& req) {
 }
 
 bool BHO3::is_finished() {
-  for (int i = 0; i < m_num_blocking_cores; i++) {
-    auto core = m_cores[i];
-    if (!(core->reached_expected_num_insts)) {
+  // Done when every core has either retired its expected instruction
+  // count or hit the configured per-core cycle cap (m_num_max_cycles).
+  for (auto& core : m_cores) {
+    if (!core->is_finished()) {
       return false;
     }
   }
-  if (llc_serialize)
-    m_llc->serialize(llc_serialization_filename);
   return true;
+}
+
+void BHO3::finalize() {
+  // Dump per-core latency histograms at end of simulation. Each core
+  // writes "{dump_path}/core_{id}_lat_hist.csv" if dump_path is set and
+  // lat_hist_sens > 0; otherwise it's a no-op.
+  for (auto& core : m_cores) {
+    core->dump_histogram();
+  }
 }
 
 void BHO3::connect_memory_system(IMemorySystem* memory_system) {
   m_llc->connect_memory_system(memory_system);
-};
+}
 
 int BHO3::get_num_cores() {
   return m_num_cores;
-};
-
-// BH Changes Begin
-BHO3LLC* BHO3::get_llc() {
-  return m_llc;
 }
 
-std::vector<BHO3Core*>& BHO3::get_cores() {
-  return m_cores;
-}
-
-}        // namespace Ramulator
+}  // namespace Ramulator

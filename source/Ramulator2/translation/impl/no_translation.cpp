@@ -1,31 +1,26 @@
-#include <iostream>
-#include <vector>
-#include <random>
-
 #include "Ramulator2/base/base.h"
-#include "Ramulator2/translation/translation.h"
-#include "Ramulator2/frontend/frontend.h"
-
+#include "Ramulator2/base/param.h"
+#include "Ramulator2/frontend/i_frontend.h"
+#include "Ramulator2/translation/i_translation.h"
 
 namespace Ramulator {
 
-class NoTranslation: public ITranslation, public Implementation {
-  RAMULATOR_REGISTER_IMPLEMENTATION(ITranslation, NoTranslation, "NoTranslation", "Use the virtual address as physical address.");
-  private:
-    Addr_t m_max_paddr;         // Max physical address
+class NoTranslation : public ITranslation, public Implementation {
+  RAMULATOR_REGISTER_IMPLEMENTATION(ITranslation, NoTranslation, "NoTranslation");
 
-  public:
-    void init() override { 
-      m_max_paddr = param<Addr_t>("max_addr").desc("Max physical address of the memory system.").required();
-    };
+ private:
+  Addr_t m_max_paddr;  // Max physical address
 
-    bool translate(Request& req) override {
-      // We dont do any translation. Just wrap the vaddr around max_paddr.
-      // Addr_t new_addr = (req.addr % m_max_paddr);
-      Addr_t new_addr = (req.addr);
-      req.addr = new_addr;
-      return true;
-    }
+ public:
+  void init() override {
+    RAMULATOR_PARSE_PARAM(m_max_paddr, Addr_t, "max_addr").required();
+  };
+
+  bool translate(Request& req) override {
+    // No virtual-to-physical translation. Just wrap around max_paddr.
+    req.addr = req.addr % m_max_paddr;
+    return true;
+  }
 };
 
-}   // namespace Ramulator
+}  // namespace Ramulator
