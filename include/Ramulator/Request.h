@@ -20,7 +20,7 @@ class Request
 {
 public:
     bool is_first_command;
-    long addr;
+    long addr = -1;
     // long addr_row;
     vector<int> addr_vec;
     // specify which core this request sent from, for virtual address translation
