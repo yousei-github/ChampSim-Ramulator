@@ -54,7 +54,7 @@
 #include "ChampSim/ramulator_dram_controller.h"
 
 #elif (RAMULATOR2 == ENABLE)
-// Use Ramulator 2.0 to simulate the memory
+// Use Ramulator 2.1 to simulate the memory
 #include "ChampSim/ramulator2_dram_controller.h"
 
 #else

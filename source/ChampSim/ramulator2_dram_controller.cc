@@ -6,7 +6,10 @@
 
 #include <cassert>
 #include <cstdio>
+#include <functional>
 #include <iostream>
+#include <map>
+#include <memory>
 #include <numeric>
 #include <utility>
 
@@ -19,8 +22,8 @@
 #include "Ramulator2/base/base.h"
 #include "Ramulator2/base/config.h"
 #include "Ramulator2/base/factory.h"
-#include "Ramulator2/frontend/frontend.h"
-#include "Ramulator2/memory_system/memory_system.h"
+#include "Ramulator2/frontend/i_frontend.h"
+#include "Ramulator2/memory_system/i_memory_system.h"
 #include "simulator_statistics.h"
 
 /* Macro */
@@ -33,37 +36,33 @@
 
 /* Function */
 
+
 #if (MEMORY_USE_HYBRID == ENABLE)
 // Enable hybrid memory system
 
 MEMORY_CONTROLLER::MEMORY_CONTROLLER(champsim::chrono::picoseconds mc_period, std::vector<channel_type*>&& ul, std::string configs, std::string configs2)
 : champsim::operable(mc_period), queues(std::move(ul)), yaml_path(std::move(configs)), yaml_path2(std::move(configs2))
 {
-    const uint32_t cpu_freq = uint32_t(ONE_SECOND_IN_MICROSECOND / mc_period.count());
-
     // Build the fast memory (memory_id == MEMORY_NUMBER_ONE)
     {
-        const YAML::Node config = Ramulator::Config::parse_config_file(yaml_path, {});
-        frontend                = Ramulator::Factory::create_frontend(config);
-        memory_system           = Ramulator::Factory::create_memory_system(config);
+        const Ramulator::ConfigNode config = Ramulator::Config::parse_config_file(yaml_path);
+        frontend                           = Ramulator::Factory::create_frontend(config);
+        memory_system                      = Ramulator::Factory::create_memory_system(config);
 
         if (frontend == nullptr || memory_system == nullptr)
         {
-            std::fprintf(stderr, "Ramulator 2.0: failed to build fast frontend / memory system from %s\n", yaml_path.c_str());
+            std::fprintf(stderr, "Ramulator 2.1: failed to build fast frontend / memory system from %s\n", yaml_path.c_str());
             std::abort();
         }
 
         const float memory_tCK = memory_system->get_tCK(); // Unit is nanosecond
         const float io_freq    = ONE_SECOND_IN_MILLISECOND / memory_tCK;
-        std::printf("Memory IO frequency: %f MHz (Ramulator 2.0 backend, fast memory).\n", io_freq);
+        std::printf("Memory IO frequency: %f MHz (Ramulator 2.1 backend, fast memory).\n", io_freq);
 
+        // ChampSim paces the memory system itself (see operate()), so the clock_ratio
+        // carried in the YAML config is unused on this path. Ramulator 2.1 made it a
+        // read-only, required config parameter, so there is nothing to set here.
         io_freq_scale = ((ONE_SECOND_IN_MICROSECOND / ONE_SECOND_IN_MILLISECOND) * memory_tCK) / mc_period.count();
-
-        frontend->set_num_cores(NUM_CPUS);
-        const uint32_t memory_controller_freq  = uint32_t(io_freq);
-        const uint32_t greatest_common_divisor = std::gcd(cpu_freq, memory_controller_freq);
-        frontend->set_clock_ratio(cpu_freq / greatest_common_divisor);
-        memory_system->set_clock_ratio(memory_controller_freq / greatest_common_divisor);
 
         frontend->connect_memory_system(memory_system);
         memory_system->connect_frontend(frontend);
@@ -73,27 +72,21 @@ MEMORY_CONTROLLER::MEMORY_CONTROLLER(champsim::chrono::picoseconds mc_period, st
 
     // Build the slow memory (memory_id == MEMORY_NUMBER_TWO)
     {
-        const YAML::Node config = Ramulator::Config::parse_config_file(yaml_path2, {});
-        frontend2               = Ramulator::Factory::create_frontend(config);
-        memory_system2          = Ramulator::Factory::create_memory_system(config);
+        const Ramulator::ConfigNode config = Ramulator::Config::parse_config_file(yaml_path2);
+        frontend2                          = Ramulator::Factory::create_frontend(config);
+        memory_system2                     = Ramulator::Factory::create_memory_system(config);
 
         if (frontend2 == nullptr || memory_system2 == nullptr)
         {
-            std::fprintf(stderr, "Ramulator 2.0: failed to build slow frontend / memory system from %s\n", yaml_path2.c_str());
+            std::fprintf(stderr, "Ramulator 2.1: failed to build slow frontend / memory system from %s\n", yaml_path2.c_str());
             std::abort();
         }
 
         const float memory_tCK = memory_system2->get_tCK(); // Unit is nanosecond
         const float io_freq    = ONE_SECOND_IN_MILLISECOND / memory_tCK;
-        std::printf("Memory IO frequency 2: %f MHz (Ramulator 2.0 backend, slow memory).\n", io_freq);
+        std::printf("Memory IO frequency 2: %f MHz (Ramulator 2.1 backend, slow memory).\n", io_freq);
 
         io_freq_scale2 = ((ONE_SECOND_IN_MICROSECOND / ONE_SECOND_IN_MILLISECOND) * memory_tCK) / mc_period.count();
-
-        frontend2->set_num_cores(NUM_CPUS);
-        const uint32_t memory_controller_freq  = uint32_t(io_freq);
-        const uint32_t greatest_common_divisor = std::gcd(cpu_freq, memory_controller_freq);
-        frontend2->set_clock_ratio(cpu_freq / greatest_common_divisor);
-        memory_system2->set_clock_ratio(memory_controller_freq / greatest_common_divisor);
 
         frontend2->connect_memory_system(memory_system2);
         memory_system2->connect_frontend(frontend2);
@@ -149,21 +142,29 @@ MEMORY_CONTROLLER::~MEMORY_CONTROLLER()
     output_statistics.write_request_in_memory  = write_request_in_memory;
     output_statistics.write_request_in_memory2 = write_request_in_memory2;
 
-    // Finalize the simulation. Recursively print all statistics from all components.
-    if (frontend != nullptr)
+    // Finalize the simulation and print all component statistics.
+    //
+    // Ramulator 2.0's IMemorySystem::finalize() emitted the stats blob itself; 2.1 split
+    // that apart, so the numbers must be refreshed with update_stats_recursive() and then
+    // written out explicitly with print_stats() before finalize() runs.
+    if (frontend != nullptr && memory_system != nullptr)
     {
+        frontend->update_stats_recursive();
+        memory_system->update_stats_recursive();
+        std::cout << "Ramulator 2.1 statistics (fast memory):" << std::endl;
+        frontend->print_stats(std::cout);
+        memory_system->print_stats(std::cout);
         frontend->finalize();
-    }
-    if (memory_system != nullptr)
-    {
         memory_system->finalize();
     }
-    if (frontend2 != nullptr)
+    if (frontend2 != nullptr && memory_system2 != nullptr)
     {
+        frontend2->update_stats_recursive();
+        memory_system2->update_stats_recursive();
+        std::cout << "Ramulator 2.1 statistics (slow memory):" << std::endl;
+        frontend2->print_stats(std::cout);
+        memory_system2->print_stats(std::cout);
         frontend2->finalize();
-    }
-    if (memory_system2 != nullptr)
-    {
         memory_system2->finalize();
     }
 }
@@ -258,8 +259,8 @@ long MEMORY_CONTROLLER::operate()
             if ((max_address <= address) && (address < max_address + max_address2))
             {
                 // The memory itself doesn't know other memories' space, so we manage the overall mapping.
-                Ramulator::Request request(static_cast<Ramulator::Addr_t>(address - max_address), Ramulator::Request::Type::Read, static_cast<int>(packet.cpu), std::bind(&MEMORY_CONTROLLER::return_data, this, std::placeholders::_1), rq_it, memory2_id);
-                stall = ! memory_system2->send(request);
+                stall = ! send_line(memory_system2, address - max_address, Ramulator::Request::Type::Read, packet.cpu,
+                    [this, dram_packet = rq_it, source_memory_id = memory2_id](Ramulator::Request& completed) { return_data(completed, dram_packet, source_memory_id); });
 
                 if (stall == false)
                 {
@@ -293,8 +294,8 @@ long MEMORY_CONTROLLER::operate()
             // Assign the request to the right memory.
             if (address < max_address)
             {
-                Ramulator::Request request(static_cast<Ramulator::Addr_t>(address), Ramulator::Request::Type::Write, static_cast<int>(packet.cpu), std::bind(&MEMORY_CONTROLLER::return_data, this, std::placeholders::_1), wq_it, memory_id);
-                stall = ! memory_system->send(request);
+                stall = ! send_line(memory_system, address, Ramulator::Request::Type::Write, packet.cpu,
+                    [this, dram_packet = wq_it, source_memory_id = memory_id](Ramulator::Request& completed) { return_data(completed, dram_packet, source_memory_id); });
 
                 if (stall == false)
                 {
@@ -305,8 +306,8 @@ long MEMORY_CONTROLLER::operate()
             else if (address < max_address + max_address2)
             {
                 // The memory itself doesn't know other memories' space, so we manage the overall mapping.
-                Ramulator::Request request(static_cast<Ramulator::Addr_t>(address - max_address), Ramulator::Request::Type::Write, static_cast<int>(packet.cpu), std::bind(&MEMORY_CONTROLLER::return_data, this, std::placeholders::_1), wq_it, memory2_id);
-                stall = ! memory_system2->send(request);
+                stall = ! send_line(memory_system2, address - max_address, Ramulator::Request::Type::Write, packet.cpu,
+                    [this, dram_packet = wq_it, source_memory_id = memory2_id](Ramulator::Request& completed) { return_data(completed, dram_packet, source_memory_id); });
 
                 if (stall == false)
                 {
@@ -466,10 +467,10 @@ void MEMORY_CONTROLLER::end_phase(unsigned)
 void MEMORY_CONTROLLER::print_deadlock()
 {
 #if (USE_VCPKG == ENABLE)
-    fmt::print("Memory controller (Ramulator 2.0) {}\n", __func__);
+    fmt::print("Memory controller (Ramulator 2.1) {}\n", __func__);
 #endif /* USE_VCPKG */
 
-    PRINTF_STATISTICS_FILE("Memory controller (Ramulator 2.0) %s\n", __func__);
+    PRINTF_STATISTICS_FILE("Memory controller (Ramulator 2.1) %s\n", __func__);
 
 #if (MEMORY_USE_SWAPPING_UNIT == ENABLE)
     std::printf("base_address[0]: %ld, base_address[1]: %ld.\n", base_address[0], base_address[1]);
@@ -504,9 +505,86 @@ void MEMORY_CONTROLLER::initiate_requests()
     }
 }
 
+bool MEMORY_CONTROLLER::send_line(Ramulator::IMemorySystem* memory, uint64_t address, int type, unsigned cpu,
+    std::function<void(Ramulator::Request&)> callback)
+{
+    const int tx_bytes = memory->get_tx_bytes();
+    assert(tx_bytes > 0);
+    const int transaction_count = static_cast<int>((BLOCK_SIZE + tx_bytes - 1) / tx_bytes);
+
+    if (transaction_count > 1)
+    {
+        /** @note
+         * Ramulator accepts or rejects one transaction at a time, so a line that needs
+         * several of them could otherwise be left half-issued when a queue fills up in
+         * the middle. Check the room up front instead and stall the whole line.
+         *
+         * The transactions of one line do not necessarily share a channel: with the
+         * CacheLineInterleave mapper the channel index is taken from just above the
+         * transaction offset, so consecutive transactions land on consecutive channels.
+         * The requirement is therefore tallied per channel.
+         */
+        std::map<int, size_t> required;  // channel id -> transactions destined for it
+        std::map<int, size_t> available; // channel id -> free queue entries on that channel
+
+        for (int i = 0; i < transaction_count; i++)
+        {
+            Ramulator::Request probe(static_cast<Ramulator::Addr_t>(address + static_cast<uint64_t>(i) * tx_bytes), type);
+            // get_queue_occupancy() runs the channel mapper, which fills probe.addr_vec[0].
+            const size_t occupancy = memory->get_queue_occupancy(probe);
+            const int channel      = probe.addr_vec.empty() ? 0 : probe.addr_vec[0];
+
+            required[channel]++;
+            available[channel] = memory->get_queue_size(probe) - occupancy;
+        }
+
+        for (const auto& [channel, needed] : required)
+        {
+            if (available[channel] < needed)
+            {
+                return false;
+            }
+        }
+    }
+
+    // The line is complete only once every transaction has come back, so the ChampSim
+    // callback runs on the last completion.
+    auto pending                    = std::make_shared<int>(transaction_count);
+    const Ramulator::Addr_t line_addr = static_cast<Ramulator::Addr_t>(address);
+
+    for (int i = 0; i < transaction_count; i++)
+    {
+        Ramulator::Request request(static_cast<Ramulator::Addr_t>(address + static_cast<uint64_t>(i) * tx_bytes), type, static_cast<int>(cpu),
+            [pending, callback, line_addr](Ramulator::Request& completed)
+            {
+                if (--(*pending) == 0 && callback)
+                {
+                    // Hand the callback the cache-line base address rather than the last
+                    // transaction's, so it sees exactly what the single-request path did.
+                    completed.addr = line_addr;
+                    callback(completed);
+                }
+            });
+        request.size_bytes = tx_bytes;
+
+        if (! memory->send(request))
+        {
+            /** @note
+             * With transaction_count == 1 this is the ordinary queue-full stall and nothing
+             * has been issued yet. With more than one, the check above already reserved the
+             * room, so a rejection here would mean the queue accounting is wrong.
+             */
+            assert(i == 0);
+            return false;
+        }
+    }
+
+    return true;
+}
+
 bool MEMORY_CONTROLLER::add_rq(request_type& packet, champsim::channel* ul)
 {
-    [[maybe_unused]] const static int type               = Ramulator::Request::Type::Read; // It means the input request is read request (Ramulator 2.0 id).
+    [[maybe_unused]] const static int type               = Ramulator::Request::Type::Read; // It means the input request is read request (Ramulator 2.1 id).
     [[maybe_unused]] const static RequestType queue_type = RequestType::Read;              // The matching id for queue queries.
 
 #if (TRACKING_LOAD_STORE_STATISTICS == ENABLE)
@@ -592,8 +670,8 @@ bool MEMORY_CONTROLLER::add_rq(request_type& packet, champsim::channel* ul)
     // Assign the request to the right memory.
     if (address < max_address)
     {
-        Ramulator::Request request(static_cast<Ramulator::Addr_t>(address), type, static_cast<int>(packet.cpu), std::bind(&MEMORY_CONTROLLER::return_data, this, std::placeholders::_1), rq_it, memory_id);
-        stall = ! memory_system->send(request);
+        stall = ! send_line(memory_system, address, type, packet.cpu,
+            [this, dram_packet = rq_it, source_memory_id = memory_id](Ramulator::Request& completed) { return_data(completed, dram_packet, source_memory_id); });
 
         if (stall == false)
         {
@@ -631,8 +709,8 @@ bool MEMORY_CONTROLLER::add_rq(request_type& packet, champsim::channel* ul)
     else if (address < max_address + max_address2)
     {
         // The memory itself doesn't know other memories' space, so we manage the overall mapping.
-        Ramulator::Request request(static_cast<Ramulator::Addr_t>(address - max_address), type, static_cast<int>(packet.cpu), std::bind(&MEMORY_CONTROLLER::return_data, this, std::placeholders::_1), rq_it, memory2_id);
-        stall = ! memory_system2->send(request);
+        stall = ! send_line(memory_system2, address - max_address, type, packet.cpu,
+            [this, dram_packet = rq_it, source_memory_id = memory2_id](Ramulator::Request& completed) { return_data(completed, dram_packet, source_memory_id); });
 
         if (stall == false)
         {
@@ -674,7 +752,7 @@ bool MEMORY_CONTROLLER::add_rq(request_type& packet, champsim::channel* ul)
 
 bool MEMORY_CONTROLLER::add_wq(request_type& packet)
 {
-    [[maybe_unused]] const static int type               = Ramulator::Request::Type::Write; // It means the input request is write request (Ramulator 2.0 id).
+    [[maybe_unused]] const static int type               = Ramulator::Request::Type::Write; // It means the input request is write request (Ramulator 2.1 id).
     [[maybe_unused]] const static RequestType queue_type = RequestType::Write;              // The matching id for queue queries.
 
     /* Operate research proposals below */
@@ -726,8 +804,8 @@ bool MEMORY_CONTROLLER::add_wq(request_type& packet)
     }
 
     address = wq_it.h_address_fm = packet.h_address_fm; // Pretend to access the Location Entry and Data (LEAD) in fast memory
-    Ramulator::Request request(static_cast<Ramulator::Addr_t>(address), Ramulator::Request::Type::Read, static_cast<int>(packet.cpu), std::bind(&MEMORY_CONTROLLER::return_data, this, std::placeholders::_1), wq_it, memory_id);
-    stall = ! memory_system->send(request);
+    stall = ! send_line(memory_system, address, Ramulator::Request::Type::Read, packet.cpu,
+        [this, dram_packet = wq_it, source_memory_id = memory_id](Ramulator::Request& completed) { return_data(completed, dram_packet, source_memory_id); });
 
     if (stall == false)
     {
@@ -753,8 +831,8 @@ bool MEMORY_CONTROLLER::add_wq(request_type& packet)
     // Assign the request to the right memory.
     if (address < max_address)
     {
-        Ramulator::Request request(static_cast<Ramulator::Addr_t>(address), type, static_cast<int>(packet.cpu), std::bind(&MEMORY_CONTROLLER::return_data, this, std::placeholders::_1), wq_it, memory_id);
-        stall = ! memory_system->send(request);
+        stall = ! send_line(memory_system, address, type, packet.cpu,
+            [this, dram_packet = wq_it, source_memory_id = memory_id](Ramulator::Request& completed) { return_data(completed, dram_packet, source_memory_id); });
 
         if (stall == false)
         {
@@ -764,8 +842,8 @@ bool MEMORY_CONTROLLER::add_wq(request_type& packet)
     else if (address < max_address + max_address2)
     {
         // The memory itself doesn't know other memories' space, so we manage the overall mapping.
-        Ramulator::Request request(static_cast<Ramulator::Addr_t>(address - max_address), type, static_cast<int>(packet.cpu), std::bind(&MEMORY_CONTROLLER::return_data, this, std::placeholders::_1), wq_it, memory2_id);
-        stall = ! memory_system2->send(request);
+        stall = ! send_line(memory_system2, address - max_address, type, packet.cpu,
+            [this, dram_packet = wq_it, source_memory_id = memory2_id](Ramulator::Request& completed) { return_data(completed, dram_packet, source_memory_id); });
 
         if (stall == false)
         {
@@ -844,16 +922,17 @@ size_t MEMORY_CONTROLLER::get_queue_size(RequestType queue_type, uint64_t addres
     return 0;
 };
 
-void MEMORY_CONTROLLER::return_data(Ramulator::Request& request)
+void MEMORY_CONTROLLER::return_data(Ramulator::Request& request, const DRAM_CHANNEL::request_type& packet, uint8_t source_memory_id)
 {
     // Recover the hardware address to physical address.
-    switch (request.memory_id)
+    uint64_t physical_address = static_cast<uint64_t>(request.addr);
+    switch (source_memory_id)
     {
     case MEMORY_NUMBER_ONE:
         // Nothing to do
         break;
     case MEMORY_NUMBER_TWO:
-        request.addr += max_address;
+        physical_address += max_address;
         break;
     default:
     {
@@ -866,10 +945,10 @@ void MEMORY_CONTROLLER::return_data(Ramulator::Request& request)
 #if (MEMORY_USE_OS_TRANSPARENT_MANAGEMENT == ENABLE) && (COLOCATED_LINE_LOCATION_TABLE == ENABLE)
     bool finish_return_data = false;
 
-    if (uint64_t(request.addr) < max_address)
+    if (physical_address < max_address)
     {
         // This could be an uncomplete write request
-        bool finish = os_transparent_management->finish_fm_access_in_incomplete_write_request_queue(request.packet.h_address);
+        bool finish = os_transparent_management->finish_fm_access_in_incomplete_write_request_queue(packet.h_address);
         if (finish)
         {
             finish_return_data = true;
@@ -877,10 +956,10 @@ void MEMORY_CONTROLLER::return_data(Ramulator::Request& request)
         }
     }
 
-    if ((uint64_t(request.addr) < max_address) && (max_address <= request.packet.h_address))
+    if ((physical_address < max_address) && (max_address <= packet.h_address))
     {
         // This could be an uncomplete read request
-        bool finish = os_transparent_management->finish_fm_access_in_incomplete_read_request_queue(request.packet.h_address);
+        bool finish = os_transparent_management->finish_fm_access_in_incomplete_read_request_queue(packet.h_address);
 
         if (finish)
         {
@@ -892,18 +971,18 @@ void MEMORY_CONTROLLER::return_data(Ramulator::Request& request)
     if (finish_return_data == false)
     {
         // This is a complete read request
-        response_type response {request.packet.address, request.packet.v_address, request.packet.data, request.packet.pf_metadata, request.packet.instr_depend_on_me};
+        response_type response {packet.address, packet.v_address, packet.data, packet.pf_metadata, packet.instr_depend_on_me};
 
-        for (auto ret : request.packet.to_return)
+        for (auto ret : packet.to_return)
         {
             ret->push_back(response); // Fill the response into the response queue
         }
     }
 
 #else
-    response_type response {request.packet.address, request.packet.v_address, request.packet.data, request.packet.pf_metadata, request.packet.instr_depend_on_me};
+    response_type response {packet.address, packet.v_address, packet.data, packet.pf_metadata, packet.instr_depend_on_me};
 
-    for (auto ret : request.packet.to_return)
+    for (auto ret : packet.to_return)
     {
         ret->push_back(response); // Fill the response into the response queue
     }
@@ -1018,14 +1097,14 @@ uint8_t MEMORY_CONTROLLER::operate_swapping()
                         // Assign the request to the right memory.
                         if (address < max_address)
                         {
-                            Ramulator::Request request(static_cast<Ramulator::Addr_t>(address), Ramulator::Request::Type::Read, coreid, std::bind(&MEMORY_CONTROLLER::return_swapping_data, this, std::placeholders::_1), memory_id);
-                            stall = ! memory_system->send(request);
+                            stall = ! send_line(memory_system, address, Ramulator::Request::Type::Read, coreid,
+                                [this, source_memory_id = memory_id](Ramulator::Request& completed) { return_swapping_data(completed, source_memory_id); });
                         }
                         else if (address < max_address + max_address2)
                         {
                             // The memory itself doesn't know other memories' space, so we manage the overall mapping.
-                            Ramulator::Request request(static_cast<Ramulator::Addr_t>(address - max_address), Ramulator::Request::Type::Read, coreid, std::bind(&MEMORY_CONTROLLER::return_swapping_data, this, std::placeholders::_1), memory2_id);
-                            stall = ! memory_system2->send(request);
+                            stall = ! send_line(memory_system2, address - max_address, Ramulator::Request::Type::Read, coreid,
+                                [this, source_memory_id = memory2_id](Ramulator::Request& completed) { return_swapping_data(completed, source_memory_id); });
                         }
                         else
                         {
@@ -1067,18 +1146,18 @@ uint8_t MEMORY_CONTROLLER::operate_swapping()
                             // Assign the request to the right memory.
                             if (address < max_address)
                             {
-                                Ramulator::Request request(static_cast<Ramulator::Addr_t>(address), Ramulator::Request::Type::Write, coreid, nullptr, memory_id);
-                                // Get data from buffer
-                                request.data = buffer[i].data[j];
-                                stall        = ! memory_system->send(request);
+                                // Ramulator 2.1 models timing only and carries no data payload, so the buffered
+                                // cache line (buffer[i].data[j]) stays in the swapping buffer rather than riding
+                                // along with the request as it did under the patched Ramulator 2.0 Request.
+                                stall = ! send_line(memory_system, address, Ramulator::Request::Type::Write, coreid, nullptr);
                             }
                             else if (address < max_address + max_address2)
                             {
                                 // The memory itself doesn't know other memories' space, so we manage the overall mapping.
-                                Ramulator::Request request(static_cast<Ramulator::Addr_t>(address - max_address), Ramulator::Request::Type::Write, coreid, nullptr, memory2_id);
-                                // Get data from buffer
-                                request.data = buffer[i].data[j];
-                                stall        = ! memory_system2->send(request);
+                                // Ramulator 2.1 models timing only and carries no data payload, so the buffered
+                                // cache line (buffer[i].data[j]) stays in the swapping buffer rather than riding
+                                // along with the request as it did under the patched Ramulator 2.0 Request.
+                                stall = ! send_line(memory_system2, address - max_address, Ramulator::Request::Type::Write, coreid, nullptr);
                             }
                             else
                             {
@@ -1140,8 +1219,14 @@ uint8_t MEMORY_CONTROLLER::operate_swapping()
 }
 
 // This function is used by memories, like Ramulator.
-void MEMORY_CONTROLLER::return_swapping_data(Ramulator::Request& request)
+void MEMORY_CONTROLLER::return_swapping_data(Ramulator::Request& request, uint8_t source_memory_id)
 {
+    // Ramulator 2.1 models timing only and returns no data payload. Under the patched
+    // Ramulator 2.0 Request this array was a member that the memory left untouched except
+    // in the TEST_SWAPPING_UNIT build, so a zero-initialised local reproduces the old
+    // behaviour exactly.
+    std::array<uint8_t, BLOCK_SIZE> data {};
+
     // Sanity check
     // assert(states == SwappingState::Swapping);
     if (states == SwappingState::Idle)
@@ -1151,13 +1236,14 @@ void MEMORY_CONTROLLER::return_swapping_data(Ramulator::Request& request)
     }
 
     // Recover the hardware address to physical address.
-    switch (request.memory_id)
+    uint64_t physical_address = static_cast<uint64_t>(request.addr);
+    switch (source_memory_id)
     {
     case MEMORY_NUMBER_ONE:
         // Nothing to do
         break;
     case MEMORY_NUMBER_TWO:
-        request.addr += max_address;
+        physical_address += max_address;
         break;
     default:
     {
@@ -1167,7 +1253,7 @@ void MEMORY_CONTROLLER::return_swapping_data(Ramulator::Request& request)
     break;
     }
 
-    uint64_t address = request.addr >> LOG2_BLOCK_SIZE;
+    uint64_t address = physical_address >> LOG2_BLOCK_SIZE;
     uint8_t segment_index;
     uint8_t entry_index;
     // Calculate entry index in the fashion of little-endian.
@@ -1177,7 +1263,7 @@ void MEMORY_CONTROLLER::return_swapping_data(Ramulator::Request& request)
         entry_index   = static_cast<uint8_t>(address - base_address[SWAPPING_SEGMENT_ONE]);
 
 #if (TEST_SWAPPING_UNIT == ENABLE)
-        request.data = memory_data[entry_index];
+        data = memory_data[entry_index];
 #endif /* TEST_SWAPPING_UNIT */
     }
     else if ((base_address[SWAPPING_SEGMENT_TWO] <= address) && (address < (base_address[SWAPPING_SEGMENT_TWO] + active_entry_number)))
@@ -1186,7 +1272,7 @@ void MEMORY_CONTROLLER::return_swapping_data(Ramulator::Request& request)
         entry_index   = static_cast<uint8_t>(address - base_address[SWAPPING_SEGMENT_TWO]);
 
 #if (TEST_SWAPPING_UNIT == ENABLE)
-        request.data = memory_data[entry_index + MEMORY_DATA_NUMBER / 2];
+        data = memory_data[entry_index + MEMORY_DATA_NUMBER / 2];
 #endif /* TEST_SWAPPING_UNIT */
     }
     else
@@ -1198,7 +1284,7 @@ void MEMORY_CONTROLLER::return_swapping_data(Ramulator::Request& request)
     // Read data
     if ((buffer[entry_index].finish == false) && (buffer[entry_index].write[segment_index] == false) && (buffer[entry_index].dirty[segment_index] == false))
     {
-        buffer[entry_index].data[segment_index] = request.data;
+        buffer[entry_index].data[segment_index] = data;
         buffer[entry_index].read[segment_index] = true;
     }
 };
@@ -1324,29 +1410,24 @@ uint8_t MEMORY_CONTROLLER::check_address(uint64_t address, uint8_t type)
 MEMORY_CONTROLLER::MEMORY_CONTROLLER(champsim::chrono::picoseconds mc_period, std::vector<channel_type*>&& ul, std::string configs)
 : champsim::operable(mc_period), queues(std::move(ul)), yaml_path(std::move(configs))
 {
-    const YAML::Node config = Ramulator::Config::parse_config_file(yaml_path, {});
-    frontend                = Ramulator::Factory::create_frontend(config);
-    memory_system           = Ramulator::Factory::create_memory_system(config);
+    const Ramulator::ConfigNode config = Ramulator::Config::parse_config_file(yaml_path);
+    frontend                           = Ramulator::Factory::create_frontend(config);
+    memory_system                      = Ramulator::Factory::create_memory_system(config);
 
     if (frontend == nullptr || memory_system == nullptr)
     {
-        std::fprintf(stderr, "Ramulator 2.0: failed to build frontend / memory system from %s\n", yaml_path.c_str());
+        std::fprintf(stderr, "Ramulator 2.1: failed to build frontend / memory system from %s\n", yaml_path.c_str());
         std::abort();
     }
 
     const float memory_tCK = memory_system->get_tCK(); // Unit is nanosecond
     const float io_freq    = ONE_SECOND_IN_MILLISECOND / memory_tCK;
-    std::printf("Memory IO frequency: %f MHz (Ramulator 2.0 backend).\n", io_freq);
+    std::printf("Memory IO frequency: %f MHz (Ramulator 2.1 backend).\n", io_freq);
 
+    // ChampSim paces the memory system itself (see operate()), so the clock_ratio
+    // carried in the YAML config is unused on this path. Ramulator 2.1 made it a
+    // read-only, required config parameter, so there is nothing to set here.
     io_freq_scale = ((ONE_SECOND_IN_MICROSECOND / ONE_SECOND_IN_MILLISECOND) * memory_tCK) / mc_period.count();
-
-    frontend->set_num_cores(NUM_CPUS);
-    /** Set clock ratio */
-    const uint32_t cpu_freq                = uint32_t(ONE_SECOND_IN_MICROSECOND / mc_period.count());
-    const uint32_t memory_controller_freq  = uint32_t(io_freq);
-    const uint32_t greatest_common_divisor = std::gcd(cpu_freq, memory_controller_freq);
-    frontend->set_clock_ratio(cpu_freq / greatest_common_divisor);
-    memory_system->set_clock_ratio(memory_controller_freq / greatest_common_divisor);
 
     frontend->connect_memory_system(memory_system);
     memory_system->connect_frontend(frontend);
@@ -1363,17 +1444,19 @@ MEMORY_CONTROLLER::~MEMORY_CONTROLLER()
     output_statistics.read_request_in_memory  = read_request_in_memory;
     output_statistics.write_request_in_memory = write_request_in_memory;
 
-    // Finalize the simulation. Recursively print all statistics from all components.
-    // Ramulator 2.0 owns its components via internal lifetimes; we just print
-    // stats before destruction. finalize() emits a YAML-formatted stats blob to
-    // stdout (and into PRINT_STATISTICS_INTO_FILE downstream consumers via the
-    // existing redirect, if enabled).
-    if (frontend != nullptr)
+    // Finalize the simulation and print all component statistics.
+    //
+    // Ramulator 2.0's IMemorySystem::finalize() emitted the stats blob itself; 2.1 split
+    // that apart, so the numbers must be refreshed with update_stats_recursive() and then
+    // written out explicitly with print_stats() before finalize() runs.
+    if (frontend != nullptr && memory_system != nullptr)
     {
+        frontend->update_stats_recursive();
+        memory_system->update_stats_recursive();
+        std::cout << "Ramulator 2.1 statistics:" << std::endl;
+        frontend->print_stats(std::cout);
+        memory_system->print_stats(std::cout);
         frontend->finalize();
-    }
-    if (memory_system != nullptr)
-    {
         memory_system->finalize();
     }
 }
@@ -1471,10 +1554,10 @@ void MEMORY_CONTROLLER::end_phase(unsigned)
 void MEMORY_CONTROLLER::print_deadlock()
 {
 #if (USE_VCPKG == ENABLE)
-    fmt::print("Memory controller (Ramulator 2.0) {}\n", __func__);
+    fmt::print("Memory controller (Ramulator 2.1) {}\n", __func__);
 #endif /* USE_VCPKG */
 
-    PRINTF_STATISTICS_FILE("Memory controller (Ramulator 2.0) %s\n", __func__);
+    PRINTF_STATISTICS_FILE("Memory controller (Ramulator 2.1) %s\n", __func__);
 }
 
 champsim::data::bytes MEMORY_CONTROLLER::size() const
@@ -1505,6 +1588,83 @@ void MEMORY_CONTROLLER::initiate_requests()
     }
 }
 
+bool MEMORY_CONTROLLER::send_line(Ramulator::IMemorySystem* memory, uint64_t address, int type, unsigned cpu,
+    std::function<void(Ramulator::Request&)> callback)
+{
+    const int tx_bytes = memory->get_tx_bytes();
+    assert(tx_bytes > 0);
+    const int transaction_count = static_cast<int>((BLOCK_SIZE + tx_bytes - 1) / tx_bytes);
+
+    if (transaction_count > 1)
+    {
+        /** @note
+         * Ramulator accepts or rejects one transaction at a time, so a line that needs
+         * several of them could otherwise be left half-issued when a queue fills up in
+         * the middle. Check the room up front instead and stall the whole line.
+         *
+         * The transactions of one line do not necessarily share a channel: with the
+         * CacheLineInterleave mapper the channel index is taken from just above the
+         * transaction offset, so consecutive transactions land on consecutive channels.
+         * The requirement is therefore tallied per channel.
+         */
+        std::map<int, size_t> required;  // channel id -> transactions destined for it
+        std::map<int, size_t> available; // channel id -> free queue entries on that channel
+
+        for (int i = 0; i < transaction_count; i++)
+        {
+            Ramulator::Request probe(static_cast<Ramulator::Addr_t>(address + static_cast<uint64_t>(i) * tx_bytes), type);
+            // get_queue_occupancy() runs the channel mapper, which fills probe.addr_vec[0].
+            const size_t occupancy = memory->get_queue_occupancy(probe);
+            const int channel      = probe.addr_vec.empty() ? 0 : probe.addr_vec[0];
+
+            required[channel]++;
+            available[channel] = memory->get_queue_size(probe) - occupancy;
+        }
+
+        for (const auto& [channel, needed] : required)
+        {
+            if (available[channel] < needed)
+            {
+                return false;
+            }
+        }
+    }
+
+    // The line is complete only once every transaction has come back, so the ChampSim
+    // callback runs on the last completion.
+    auto pending                    = std::make_shared<int>(transaction_count);
+    const Ramulator::Addr_t line_addr = static_cast<Ramulator::Addr_t>(address);
+
+    for (int i = 0; i < transaction_count; i++)
+    {
+        Ramulator::Request request(static_cast<Ramulator::Addr_t>(address + static_cast<uint64_t>(i) * tx_bytes), type, static_cast<int>(cpu),
+            [pending, callback, line_addr](Ramulator::Request& completed)
+            {
+                if (--(*pending) == 0 && callback)
+                {
+                    // Hand the callback the cache-line base address rather than the last
+                    // transaction's, so it sees exactly what the single-request path did.
+                    completed.addr = line_addr;
+                    callback(completed);
+                }
+            });
+        request.size_bytes = tx_bytes;
+
+        if (! memory->send(request))
+        {
+            /** @note
+             * With transaction_count == 1 this is the ordinary queue-full stall and nothing
+             * has been issued yet. With more than one, the check above already reserved the
+             * room, so a rejection here would mean the queue accounting is wrong.
+             */
+            assert(i == 0);
+            return false;
+        }
+    }
+
+    return true;
+}
+
 bool MEMORY_CONTROLLER::add_rq(const request_type& packet, champsim::channel* ul)
 {
     const static int type            = Ramulator::Request::Type::Read; // It means the input request is read request.
@@ -1525,8 +1685,8 @@ bool MEMORY_CONTROLLER::add_rq(const request_type& packet, champsim::channel* ul
     // Assign the request to the right memory.
     if (address < max_address)
     {
-        Ramulator::Request request(static_cast<Ramulator::Addr_t>(address), type, static_cast<int>(packet.cpu), std::bind(&MEMORY_CONTROLLER::return_data, this, std::placeholders::_1), rq_it, memory_id);
-        stall = ! memory_system->send(request);
+        stall = ! send_line(memory_system, address, type, packet.cpu,
+            [this, dram_packet = rq_it](Ramulator::Request&) { return_data(dram_packet); });
 
         if (stall == false)
         {
@@ -1567,8 +1727,8 @@ bool MEMORY_CONTROLLER::add_wq(const request_type& packet)
     // Assign the request to the right memory.
     if (address < max_address)
     {
-        Ramulator::Request request(static_cast<Ramulator::Addr_t>(address), type, static_cast<int>(packet.cpu), std::bind(&MEMORY_CONTROLLER::return_data, this, std::placeholders::_1), wq_it, memory_id);
-        stall = ! memory_system->send(request);
+        stall = ! send_line(memory_system, address, type, packet.cpu,
+            [this, dram_packet = wq_it](Ramulator::Request&) { return_data(dram_packet); });
 
         if (stall == false)
         {
@@ -1629,11 +1789,11 @@ size_t MEMORY_CONTROLLER::get_queue_size(RequestType queue_type, uint64_t addres
     return 0;
 };
 
-void MEMORY_CONTROLLER::return_data(Ramulator::Request& request)
+void MEMORY_CONTROLLER::return_data(const DRAM_CHANNEL::request_type& packet)
 {
-    response_type response {request.packet.address, request.packet.v_address, request.packet.data, request.packet.pf_metadata, request.packet.instr_depend_on_me};
+    response_type response {packet.address, packet.v_address, packet.data, packet.pf_metadata, packet.instr_depend_on_me};
 
-    for (auto ret : request.packet.to_return)
+    for (auto ret : packet.to_return)
     {
         ret->push_back(response); // Fill the response into the response queue
     }

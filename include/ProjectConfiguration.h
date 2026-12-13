@@ -15,7 +15,7 @@
 #define USE_OPENMP                 (ENABLE)  // Whether use OpenMP to speedup the simulation
 #define USE_VCPKG                  (ENABLE)  // Whether use Vcpkg (Not work currently)
 #define RAMULATOR                  (DISABLE) // Whether use Ramulator 1.0 (legacy, templated). Mutually exclusive with RAMULATOR2.
-#define RAMULATOR2                 (ENABLE)  // Whether use Ramulator 2.0 (modular, YAML-driven). Mutually exclusive with RAMULATOR. Supports single and hybrid memory.
+#define RAMULATOR2                 (ENABLE)  // Whether use Ramulator 2.1 (modular, YAML-driven). Mutually exclusive with RAMULATOR. Supports single and hybrid memory.
 #define MEMORY_USE_HYBRID          (DISABLE) // Whether use hybrid memory system instead of single memory systems
 #define CPU_USE_MULTIPLE_CORES     (DISABLE) // Whether CPU uses multiple cores to run simulation (go to include/ChampSim/champsim_constants.h to check related parameters)
 #define PRINT_STATISTICS_INTO_FILE (ENABLE)  // Whether print simulation statistics into files
