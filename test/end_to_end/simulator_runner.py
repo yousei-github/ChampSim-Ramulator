@@ -4,7 +4,7 @@ This module is intentionally free of any pytest dependency so it can be reused
 by ad-hoc scripts as well. Everything uses pathlib + subprocess so it works the
 same on Linux, macOS, and Windows.
 
-The simulation *mode* (ChampSim-only / Ramulator 1.0 / Ramulator 2.0, single vs
+The simulation *mode* (ChampSim-only / Ramulator 1.0 / Ramulator 2.1, single vs
 hybrid memory) is a compile-time decision baked into the binary via the macros in
 ``include/ProjectConfiguration.h``. A given binary therefore only accepts the
 config-file arguments that match the mode it was compiled with; ``Mode`` below
@@ -99,7 +99,7 @@ def config_args_for_mode(mode: Mode, repo_root: Path) -> list[Path]:
     Mirrors the documented run commands in ../../README.md:
       * ChampSim-only      -> no config file
       * Ramulator 1.0      -> configs/*.cfg   (1 single / 2 hybrid: fast then slow)
-      * Ramulator 2.0      -> configs/r2/*.yaml (1 single / 2 hybrid: fast then slow)
+      * Ramulator 2.1      -> configs/r2/*.yaml (1 single / 2 hybrid: fast then slow)
     """
     configs = repo_root / "configs"
 

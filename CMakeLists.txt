@@ -117,7 +117,6 @@ find_package(BZip2           REQUIRED)
 find_package(LibLZMA         REQUIRED)
 find_package(ZLIB            REQUIRED)
 find_package(yaml-cpp CONFIG REQUIRED)
-find_package(spdlog   CONFIG REQUIRED)
 
 # Build system options for unit test
 # ChampSim unit test configuration (CMake Cache, boolean, override with -D BUILD_CHAMPSIM_TESTS=ON at configure time, or use the "tests" preset)
@@ -130,7 +129,7 @@ message(STATUS "BUILD_CHAMPSIM_TESTS: ${BUILD_CHAMPSIM_TESTS}")
 # Every simulator source except source/main.cc lands here, so that both the simulator executable and
 # the unit test executable compile these translation units exactly once and share the resulting objects.
 #
-# OBJECT (rather than STATIC) is required: Ramulator 2.0 registers its implementations with static
+# OBJECT (rather than STATIC) is required: Ramulator 2.1 registers its implementations with static
 # initializers (RAMULATOR_REGISTER_IMPLEMENTATION in include/Ramulator2/base/base.h). A static archive
 # would let the linker drop those translation units, because nothing references them by symbol.
 add_library(champsim_core OBJECT)
@@ -168,8 +167,7 @@ target_link_libraries(champsim_core
     LibLZMA::LibLZMA
     BZip2::BZip2
     ZLIB::ZLIB
-    yaml-cpp::yaml-cpp
-    spdlog::spdlog)
+    yaml-cpp::yaml-cpp)
 
 # Building an executable
 add_executable(${EXECUTABLE_NAME}) # This command creates a target. In CMake lingo, a target is a name the developer gives to a collection of properties

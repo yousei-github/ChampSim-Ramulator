@@ -10,8 +10,7 @@
     "liblzma",
     "zlib",
     "catch2",
-    "yaml-cpp",
-    "spdlog"
+    "yaml-cpp"
   ],
   "overrides": [
     { "name": "fmt", "version": "9.1.0" }
