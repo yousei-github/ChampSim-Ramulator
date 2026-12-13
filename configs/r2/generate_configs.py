@@ -112,10 +112,10 @@ def build(name, spec):
     make_refresh = spec.get("refresh_manager", ramulator.refresh_manager.AllBank)
     controller = spec["controller"](
         dram=dram,
-        # Options: ['FRFCFS', 'FRFCFSRowHit'] from source/Ramulator2/controller/rowpolicy/impl/
+        # Options: ['FRFCFS', 'FRFCFSRowHit'] from source/Ramulator2/controller/scheduler/impl/
         scheduler=ramulator.scheduler.FRFCFS(),
         refresh_manager=make_refresh(),
-        # Options: ['ClosedCAP', 'Open'] from source/Ramulator2/controller/scheduler/impl/
+        # Options: ['ClosedCAP', 'Open'] from source/Ramulator2/controller/rowpolicy/impl/
         row_policy=ramulator.row_policy.ClosedCAP(cap=4),
         # Options: ['ChRaBaRoCo', 'MOP4CLXOR', 'PassThroughAddrMapper', 'RITAddrMapper', 'RoBaRaCoCh'] from source/Ramulator2/controller/addr_mapper/impl/
         addr_mapper=ramulator.addr_mapper.RoBaRaCoCh(),
